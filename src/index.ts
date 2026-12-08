@@ -1,13 +1,20 @@
 import type { Plugin } from "@opencode/plugin";
-import { cacheReusePlan, createCacheTracker } from "./cache.ts";
+import { cacheHitRatio, cacheReusePlan, createCacheTracker, type GenerationTokenStats } from "./cache.ts";
 import { buildCheckpoint, completeSummary, isCompleteSummary, stripAppendedState } from "./checkpoint.ts";
 import { subscribe } from "./events.ts";
 import { getGitEngineeringState } from "./git-state.ts";
 import { createModelLimits, modelKey, modelLabel, type ModelRef } from "./model-limits.ts";
 import { adaptKeptMessages, keptMessages, readMaxRecentTokens, trimRecentContext } from "./recent.ts";
-import { readSessionFacts } from "./session.ts";
+import { parseCheckpoint, readSessionFacts } from "./session.ts";
 import { createShellTracker } from "./shells.ts";
-import { carriedSubagents, carriedSubagentsVerified, formatSubagent, runningSubagents, type ContextMessage } from "./subagents.ts";
+import {
+  carriedSubagents,
+  carriedSubagentsVerified,
+  formatSubagent,
+  isSessionFinished,
+  runningSubagents,
+  type ContextMessage,
+} from "./subagents.ts";
 import { createThresholdWatcher, readThresholdConfig } from "./threshold.ts";
 
 const PLUGIN_ID = "opencode-smart-compaction";
@@ -49,6 +56,11 @@ export function summaryModels(compaction: ModelRef, session?: ModelRef): ModelRe
   });
 }
 
+export function isContextOverflowError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /context.*length|too many tokens|maximum context|prompt is too long|input.*exceeds|token limit/i.test(message);
+}
+
 /** Errors that another attempt cannot fix: cancellation, authentication, permission, and quota. */
 export function isFatalGenerationError(error: unknown): boolean {
   const message = (error instanceof Error ? error.message : String(error)).toLowerCase();
@@ -88,24 +100,65 @@ export default {
         // The turns OpenCode keeps verbatim are summarized too, so requests can carry only the newest of them.
         const kept = context && maxRecentTokens > 0 ? keptMessages(event.messages, context) : undefined;
         const adapted = kept === undefined ? undefined : adaptKeptMessages(kept);
-        const facts = readSessionFacts(adapted ? [...event.messages, ...adapted.messages] : event.messages);
+        const sourceMessages = adapted ? [...event.messages, ...adapted.messages] : event.messages;
+        const facts = readSessionFacts(sourceMessages);
         if (!facts.transcript.trim()) return;
         const session = await ctx.session.get({ sessionID: event.sessionID });
-        const git = await getGitEngineeringState(session.location.directory || ctx.location.directory);
+        const rootDir = session.location.directory || ctx.location.directory;
+        const git = await getGitEngineeringState(rootDir);
         const carriedVerified = carriedSubagentsVerified(facts.previousSummary);
-        const checkpoint = buildCheckpoint(facts, git, {
+        const messageTexts = event.messages.flatMap((message) =>
+          message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])),
+        );
+        const carried = carriedSubagents(facts.previousSummary);
+        const carriedIDs = new Set(carried.map((s) => s.sessionID));
+        const liveLaunchedIDs = new Set(
+          (context ?? []).flatMap((m) =>
+            m.type === "assistant"
+              ? m.content.flatMap((p) =>
+                  p.type === "tool" && p.name === "subagent" && p.state.status === "completed" && typeof p.state.metadata?.sessionID === "string"
+                    ? [p.state.metadata.sessionID]
+                    : [],
+                )
+              : [],
+          ),
+        );
+        let activeSubagents = runningSubagents(
+          context ?? [],
+          carried,
+          carriedVerified ? [] : [facts.transcript, ...messageTexts],
+          carriedVerified,
+        );
+        // Verify carried-only subagent IDs against live session state when available.
+        if (activeSubagents.length > 0) {
+          const checked = await Promise.all(
+            activeSubagents.map(async (sub) => {
+              if (!carriedIDs.has(sub.sessionID) || liveLaunchedIDs.has(sub.sessionID)) return sub;
+              try {
+                const info = await ctx.session.get({ sessionID: sub.sessionID });
+                return isSessionFinished(info as { time?: { busy?: number; idle?: number } }) ? undefined : sub;
+              } catch {
+                return sub;
+              }
+            }),
+          );
+          activeSubagents = checked.filter((s): s is NonNullable<typeof s> => s !== undefined);
+        }
+        const subagentLines = activeSubagents.map(formatSubagent);
+        const stateArgs = {
           backgroundProcesses: shells.running(event.sessionID),
-          runningSubagents: runningSubagents(context ?? [], carriedSubagents(facts.previousSummary), carriedVerified ? [] : [
-            facts.transcript,
-            ...event.messages.flatMap((message) => message.content.flatMap((part) => part.type === "text" ? [part.text] : [])),
-          ], carriedVerified).map(formatSubagent),
+          runningSubagents: subagentLines,
           subagentsVerified: context !== undefined,
           recentSummarized: adapted?.complete === true,
           cachedRecentSummarized: maxRecentTokens > 0,
-        });
-        const modelLimits = cacheReuse ? await limits.get(modelKey(event.model)).catch(() => undefined) : undefined;
+          rootDir: git.rootDir || rootDir,
+        };
+        const checkpoint = buildCheckpoint(facts, git, stateArgs);
+        const currentModelKey = modelKey(event.model);
+        const modelLimits = cacheReuse ? await limits.get(currentModelKey).catch(() => undefined) : undefined;
         const plan = cacheReusePlan({
           enabled: cacheReuse,
+          circuitOpen: cache.isCircuitOpen(currentModelKey),
           model: event.model,
           context,
           step: cache.get(event.sessionID),
@@ -114,48 +167,93 @@ export default {
           now: Date.now(),
         });
         const skipped = typeof plan === "string" ? ` cache-reuse-skipped=${plan}` : "";
-        const attempt = async (mode: Mode, model: ModelRef, prompt: string, generate: () => Promise<{ text: string }>) => {
+        type GenerateResult = { text: string; tokens?: GenerationTokenStats & { output?: number }; cost?: number };
+        const attempt = async (
+          mode: Mode,
+          model: ModelRef,
+          prompt: string,
+          activeCheckpoint: Pick<typeof checkpoint, "protectedFacts" | "appendix" | "cachedAppendix">,
+          generate: () => Promise<GenerateResult>,
+        ): Promise<"ok" | "overflow" | "fail"> => {
           const start = Date.now();
           const label = modelLabel(model);
           try {
-            const { text } = await generate();
+            const result = await generate();
+            const { text, tokens, cost } = result;
+            const ratio = mode === "cached" ? cache.recordGeneration(modelKey(model), tokens) : cacheHitRatio(tokens).ratio;
             const outcome = isCompleteSummary(stripAppendedState(text)) ? "ok" : text.trim() ? "incomplete" : "empty";
             attempts.push({ mode, model: label, ms: Date.now() - start, outcome });
-            if (outcome !== "ok") return false;
+            if (outcome !== "ok") return "fail";
             const summary = completeSummary(text, {
-              protectedFacts: checkpoint.protectedFacts,
-              appendix: mode === "cached" ? checkpoint.cachedAppendix : checkpoint.appendix,
+              protectedFacts: activeCheckpoint.protectedFacts,
+              appendix: mode === "cached" ? activeCheckpoint.cachedAppendix : activeCheckpoint.appendix,
             });
             const durationMs = Date.now() - started;
+            const tokenMeta = tokens
+              ? {
+                  input: tokens.input ?? 0,
+                  output: tokens.output ?? 0,
+                  cacheRead: tokens.cache?.read ?? 0,
+                  cacheWrite: tokens.cache?.write ?? 0,
+                  ...(ratio !== undefined ? { cacheHitRatio: Number(ratio.toFixed(3)) } : {}),
+                  ...(typeof cost === "number" ? { cost } : {}),
+                }
+              : undefined;
             event.result = {
               summary,
-              metadata: { smartCompaction: {
-                mode, model: label, durationMs, summaryChars: summary.length, promptChars: prompt.length,
-                ...(typeof plan === "string" ? { cacheSkipped: plan } : {}),
-                attempts,
-              } },
+              metadata: {
+                smartCompaction: {
+                  mode,
+                  model: label,
+                  durationMs,
+                  summaryChars: summary.length,
+                  promptChars: prompt.length,
+                  ...(tokenMeta ? { tokens: tokenMeta } : {}),
+                  ...(typeof plan === "string" ? { cacheSkipped: plan } : {}),
+                  attempts,
+                },
+              },
             };
-            console.info(`[${PLUGIN_ID}] checkpoint: mode=${mode} model=${label} attempts=${attempts.length} ${(durationMs / 1_000).toFixed(1)}s summary=${summary.length} chars${skipped}`);
-            return true;
+            const hitInfo = ratio !== undefined ? ` cacheHit=${Math.round(ratio * 100)}%` : "";
+            console.info(
+              `[${PLUGIN_ID}] checkpoint: mode=${mode} model=${label} attempts=${attempts.length} ${(durationMs / 1_000).toFixed(1)}s summary=${summary.length} chars${hitInfo}${skipped}`,
+            );
+            return "ok";
           } catch (error) {
             attempts.push({ mode, model: label, ms: Date.now() - start, outcome: errorMessage(error) });
             if (isFatalGenerationError(error)) throw error;
-            return false;
+            return isContextOverflowError(error) ? "overflow" : "fail";
           }
         };
         if (typeof plan !== "string") {
-          if (await attempt("cached", event.model, checkpoint.cachedPrompt, async () => {
+          const cachedOutcome = await attempt("cached", event.model, checkpoint.cachedPrompt, checkpoint, async () => {
             const request = { maxTokens: plan.maxTokens, prompt: checkpoint.cachedPrompt, model: modelLabel(event.model) };
             inFlight.set(event.sessionID, request);
             try {
-              return await ctx.session.generate({ sessionID: event.sessionID, prompt: checkpoint.cachedPrompt });
+              return (await ctx.session.generate({ sessionID: event.sessionID, prompt: checkpoint.cachedPrompt })) as GenerateResult;
             } finally {
               if (inFlight.get(event.sessionID) === request) inFlight.delete(event.sessionID);
             }
-          })) return;
+          });
+          if (cachedOutcome === "ok") return;
         }
+        const generateText =
+          (ctx as { experimental?: { generate?: { text: typeof ctx.generate.text } } }).experimental?.generate?.text ??
+          ctx.generate.text;
+        let compactCheckpoint: typeof checkpoint | undefined;
         for (const model of summaryModels(event.model, session.model)) {
-          if (await attempt("stateless", model, checkpoint.prompt, () => ctx.generate.text({ prompt: checkpoint.prompt, model }))) return;
+          const res = await attempt("stateless", model, checkpoint.prompt, checkpoint, () =>
+            generateText({ prompt: checkpoint.prompt, model }),
+          );
+          if (res === "ok") return;
+          if (res === "overflow") {
+            compactCheckpoint ??= buildCheckpoint(readSessionFacts(sourceMessages, { compact: true }), git, stateArgs);
+            if ((await attempt("stateless", model, compactCheckpoint.prompt, compactCheckpoint, () =>
+              generateText({ prompt: compactCheckpoint!.prompt, model }),
+            )) === "ok") {
+              return;
+            }
+          }
         }
         warn(`using OpenCode's compaction: ${attemptList(attempts)}${skipped}`);
       } catch (error) {

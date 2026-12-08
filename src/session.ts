@@ -183,7 +183,7 @@ function resultText(part: Extract<Part, { type: "tool-result" }>): string {
   return typeof result.value === "string" ? result.value : (JSON.stringify(result.value) ?? "");
 }
 
-function flatten(message: Message, isRecent: boolean): string {
+function flatten(message: Message, isRecent: boolean, compact = false): string {
   if (message.role === "system") return "";
   const speaker = message.role === "user" ? "User" : "Assistant";
   return message.content
@@ -192,6 +192,7 @@ function flatten(message: Message, isRecent: boolean): string {
         case "text":
           return part.text ? [`[${speaker}]: ${part.text}`] : [];
         case "reasoning": {
+          if (compact) return [];
           const budget = isRecent ? 800 : 400;
           return part.text.trim() ? [`[Assistant reasoning]: ${truncateHeadAndTail(part.text.trim(), budget, budget)}`] : [];
         }
@@ -202,7 +203,8 @@ function flatten(message: Message, isRecent: boolean): string {
         case "tool-result": {
           const isError = part.result.type === "error";
           const text = part.name === "shell" ? cleanTerminalOutput(resultText(part)) : resultText(part);
-          const budget = toolResultBudget(part.name, isError, isRecent);
+          const rawBudget = toolResultBudget(part.name, isError, isRecent);
+          const budget = compact ? Math.max(150, Math.floor(rawBudget / 2)) : rawBudget;
           return [`[${isError ? "Tool error" : "Tool result"}: ${part.name}]: ${truncateHeadAndTail(text, budget, budget)}`];
         }
         default:
@@ -246,7 +248,8 @@ function recentToolCalls(recent: string): Array<{ name: string; input: unknown }
   });
 }
 
-export function readSessionFacts(messages: readonly Message[]): SessionFacts {
+export function readSessionFacts(messages: readonly Message[], options?: { compact?: boolean }): SessionFacts {
+  const compact = options?.compact ?? false;
   const userTexts: string[] = [];
   const lines: string[] = [];
   const failed = new Set<string>();
@@ -272,7 +275,7 @@ export function readSessionFacts(messages: readonly Message[]): SessionFacts {
       }
       if (text) userTexts.push(text);
     }
-    const line = flatten(message, messages.length - index <= RECENT_MESSAGES);
+    const line = flatten(message, messages.length - index <= RECENT_MESSAGES, compact);
     if (line) lines.push(line);
   }
 

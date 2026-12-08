@@ -11,6 +11,7 @@ import {
   cachedCompactionPrompt,
   extractProtectedFacts,
   formatFileOperationsXml,
+  LONG_SUMMARY_NUDGE,
   sanitizeTagContent,
   SMART_COMPACTION_INITIAL_PROMPT,
   SMART_COMPACTION_SYSTEM_PROMPT,
@@ -102,6 +103,8 @@ export interface Checkpoint {
   cachedAppendix: string;
 }
 
+export const LONG_PREVIOUS_SUMMARY_CHARS = 12_000;
+
 /** Session state appended after the summary beside the file and worktree state. */
 export interface CheckpointState {
   backgroundProcesses?: string[];
@@ -110,14 +113,16 @@ export interface CheckpointState {
   /** The summary also covers the turns OpenCode keeps verbatim, so the recent context may be shortened in requests. */
   recentSummarized?: boolean;
   cachedRecentSummarized?: boolean;
+  rootDir?: string;
 }
 
 export function buildCheckpoint(
   facts: SessionFacts,
   git: GitEngineeringState,
-  { backgroundProcesses = [], runningSubagents = [], subagentsVerified = true, recentSummarized = false, cachedRecentSummarized = false }: CheckpointState = {},
+  { backgroundProcesses = [], runningSubagents = [], subagentsVerified = true, recentSummarized = false, cachedRecentSummarized = false, rootDir }: CheckpointState = {},
 ): Checkpoint {
   const previousSummary = facts.previousSummary ? semanticSummary(facts.previousSummary) : undefined;
+  const longPrevious = Boolean(previousSummary && previousSummary.length > LONG_PREVIOUS_SUMMARY_CHARS);
   const protectedFacts = extractProtectedFacts(facts.userTexts, previousSummary);
 
   const sections = [
@@ -130,6 +135,7 @@ export function buildCheckpoint(
   const protectedBlock = protectedFacts.length > 0 ? `<protected-facts>\n${protectedFacts.map(sanitizeTagContent).join("\n")}\n</protected-facts>` : undefined;
   if (protectedBlock) sections.push(protectedBlock);
   sections.push(previousSummary ? SMART_COMPACTION_UPDATE_PROMPT : SMART_COMPACTION_INITIAL_PROMPT);
+  if (longPrevious) sections.push(LONG_SUMMARY_NUDGE);
 
   const appendix = formatFileOperationsXml({
     readFiles: facts.readFiles,
@@ -141,11 +147,12 @@ export function buildCheckpoint(
     activeBackgroundProcesses: backgroundProcesses,
     runningSubagents,
     subagentsVerified,
+    rootDir,
   });
   const marker = recentSummarized || cachedRecentSummarized ? formatFileOperationsXml({ recentSummarized: true }) : "";
   return {
     prompt: sections.join("\n\n"),
-    cachedPrompt: cachedCompactionPrompt(!!previousSummary, protectedBlock),
+    cachedPrompt: cachedCompactionPrompt(!!previousSummary, protectedBlock, longPrevious),
     protectedFacts,
     appendix: appendix + (recentSummarized ? marker : ""),
     cachedAppendix: appendix + (cachedRecentSummarized ? marker : ""),

@@ -14,7 +14,7 @@ import type { ContextMessage } from "./subagents.ts";
 
 type Message = SessionCompaction["messages"][number];
 
-export const DEFAULT_MAX_RECENT_TOKENS = 40_000;
+export const DEFAULT_MAX_RECENT_TOKENS = 24_000;
 /** OpenCode estimates tokens as characters divided by four; the bound uses the same measure. */
 const CHARS_PER_TOKEN = 4;
 export const RECENT_OMITTED_NOTE = "[Earlier turns of this recent context are omitted here; the summary above covers them.]";
@@ -77,6 +77,7 @@ export function adaptKeptMessages(stored: readonly ContextMessage[]): { messages
           ? [text("assistant", `[Historical compaction failure]: ${message.error.type}: ${truncateHeadAndTail(message.error.message, 1_500, 1_500)}`)]
           : [];
       case "shell":
+        if ((message as { metadata?: { background?: boolean } }).metadata?.background === true) return [];
         return [
           {
             role: "assistant",
@@ -87,6 +88,11 @@ export function adaptKeptMessages(stored: readonly ContextMessage[]): { messages
             content: [{ type: "tool-result", id: message.id, name: "shell", result: { type: "content", value: [{ type: "text", text: `status=${message.status}, exit=${message.exit ?? "unknown"}\n${message.output?.output ?? ""}` }] } }],
           },
         ];
+      case "agent-switched":
+      case "model-switched":
+        return [];
+      case "location-switched":
+        return [text("user", `The working directory has been changed to ${message.location.directory}.`)];
       case "assistant": {
         const content: unknown[] = [];
         const results: unknown[] = [];
@@ -165,9 +171,15 @@ export function trimRecentContext(messages: Message[], maxTokens: number): numbe
       const recentStart = part.text.indexOf(RECENT_OPEN);
       const recentEnd = part.text.lastIndexOf(RECENT_CLOSE);
       if (recentStart === -1 || recentEnd <= recentStart) return part;
-      if (!summarizesRecent(parseCheckpoint(part.text)?.summary)) return part;
+      const parsedSummary = parseCheckpoint(part.text)?.summary;
+      if (!summarizesRecent(parsedSummary)) return part;
+      const summaryTokens = Math.ceil((parsedSummary?.length ?? 0) / CHARS_PER_TOKEN);
+      const effectiveMaxTokens = Math.min(
+        maxTokens,
+        Math.max(Math.min(4_000, maxTokens), maxTokens - Math.max(0, summaryTokens - 4_000)),
+      );
       const bodyStart = recentStart + RECENT_OPEN.length;
-      const bounded = boundRecent(part.text.slice(bodyStart, recentEnd), maxTokens * CHARS_PER_TOKEN);
+      const bounded = boundRecent(part.text.slice(bodyStart, recentEnd), effectiveMaxTokens * CHARS_PER_TOKEN);
       if (bounded === undefined) return part;
       trimmed++;
       return withFields(part, { text: part.text.slice(0, bodyStart) + bounded + part.text.slice(recentEnd) });

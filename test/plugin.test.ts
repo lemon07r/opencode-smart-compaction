@@ -9,9 +9,9 @@ import { cacheReusePlan, createCacheTracker } from "../src/cache.ts";
 import { createModelLimits } from "../src/model-limits.ts";
 import { getGitEngineeringState } from "../src/git-state.ts";
 import { parseCheckpoint, readSessionFacts, summarizesRecent } from "../src/session.ts";
-import { extractProtectedFacts, formatFileOperationsXml } from "../src/prompt.ts";
-import { adaptKeptMessages, boundRecent, keptMessages, RECENT_OMITTED_NOTE, trimRecentContext } from "../src/recent.ts";
-import { carriedSubagents, carriedSubagentsVerified, formatSubagent, runningSubagents } from "../src/subagents.ts";
+import { extractProtectedFacts, formatFileOperationsXml, LONG_SUMMARY_NUDGE } from "../src/prompt.ts";
+import { adaptKeptMessages, boundRecent, DEFAULT_MAX_RECENT_TOKENS, keptMessages, RECENT_OMITTED_NOTE, trimRecentContext } from "../src/recent.ts";
+import { carriedSubagents, carriedSubagentsVerified, extractCompletedSubagentIDs, formatSubagent, isSessionFinished, runningSubagents } from "../src/subagents.ts";
 import plugin from "../src/index.ts";
 import { createThresholdWatcher } from "../src/threshold.ts";
 
@@ -1272,9 +1272,6 @@ test("unsupported stored content and attachments withhold the kept-tail marker",
   const unsupported = [
     { type: "compaction", status: "completed", summary: "other checkpoint", recent: "unknown recent content" },
     { type: "compaction", status: "running", summary: "unfinished", recent: "unknown recent content" },
-    { type: "agent-switched", agent: "worker" },
-    { type: "model-switched", model: { providerID: "p", id: "m" } },
-    { type: "location-switched", directory: "/other" },
     { type: "future-message", text: "unrecognized content" },
     { type: "user", text: "inline attachment", files: [{ data: "ZmlsZQ==", mime: "text/plain", source: { type: "inline" } }] },
     { type: "user", text: "URI attachment", files: [{ data: "", mime: "image/png", source: { type: "uri", uri: "file:///repo/picture.png" } }] },
@@ -1411,4 +1408,106 @@ test("subagent tracking recovers after a failed scan and completion records move
   assert.ok(recovered.result);
   assert.deepEqual(carriedSubagents(recovered.result.summary).map((child) => child.sessionID), ["ses_active"], "the original synthetic completion is no longer in the active context");
   assert.doesNotMatch(recovered.result.summary, /unverified/);
+});
+
+test("OpenCode 2.4+ background-result tags and live isSessionFinished prune zombie subagents", () => {
+  const xml = '<background-result kind="subagent" sessionID="ses_done1" state="completed" description="x">ok</background-result>';
+  assert.deepEqual(extractCompletedSubagentIDs(xml), ["ses_done1"]);
+  assert.deepEqual(runningSubagents([], [{ sessionID: "ses_done1", agent: "explore" }], [xml], false), []);
+  assert.equal(isSessionFinished({ time: { busy: 100, idle: 200 } }), true);
+  assert.equal(isSessionFinished({ time: { busy: 300, idle: 200 } }), false);
+  assert.equal(isSessionFinished({ time: { idle: 100 } }), true);
+  assert.equal(isSessionFinished({ time: { busy: 100 } }), false);
+});
+
+test("cache tracker circuit breaker trips on large low-hit cached generation and resets on high hit", () => {
+  const tracker = createCacheTracker();
+  const key = "cliproxy/claude-opus-5-5#medium";
+  assert.equal(tracker.isCircuitOpen(key, 1_000), false);
+  // Under 10k tokens should not trip.
+  tracker.recordGeneration(key, { input: 5_000, cache: { read: 0, write: 1_000 } }, 1_000);
+  assert.equal(tracker.isCircuitOpen(key, 1_000), false);
+  // >=10k tokens with <25% hit trips circuit.
+  tracker.recordGeneration(key, { input: 1_000, cache: { read: 4_000, write: 200_000 } }, 2_000);
+  assert.equal(tracker.isCircuitOpen(key, 2_500), true);
+  assert.equal(cacheReusePlan({
+    enabled: true,
+    circuitOpen: tracker.isCircuitOpen(key, 2_500),
+    model: { providerID: "cliproxy", id: "claude-opus-5-5", variant: "medium" },
+    context: [],
+    now: 2_500,
+    prompt: "p",
+  }), "cache-miss-circuit-open");
+  // High hit clears circuit.
+  tracker.recordGeneration(key, { input: 1_000, cache: { read: 190_000, write: 5_000 } }, 3_000);
+  assert.equal(tracker.isCircuitOpen(key, 3_000), false);
+});
+
+test("cleanExtractedUrl strips markdown emphasis, extractProtectedFacts skips Retained Identifiers and caps at 25/2000", () => {
+  assert.deepEqual(extractProtectedFacts(["See **https://example.com/a** and _https://example.com/b_"]), [
+    "https://example.com/a",
+    "https://example.com/b",
+  ]);
+  const prev = `## 1. Primary Goal\nkeep https://goal.example.com\n\n### Retained Identifiers\n- https://stale.example.com`;
+  const carried = extractProtectedFacts(["Current https://new.example.com"], prev);
+  assert.deepEqual(carried, ["https://new.example.com", "https://goal.example.com"]);
+  const manyUrls = Array.from({ length: 40 }, (_, i) => `https://example.com/item/${i}`);
+  const capped = extractProtectedFacts(manyUrls);
+  assert.equal(capped.length, 25);
+  assert.equal(capped[0], "https://example.com/item/39");
+});
+
+test("adaptKeptMessages supports 2.4+ switched events and skips background shells", () => {
+  const adapted = adaptKeptMessages([
+    { type: "agent-switched", agent: "worker" },
+    { type: "model-switched", model: { providerID: "p", id: "m" } },
+    { type: "location-switched", location: { directory: "/repo/sub" } },
+    { type: "shell", id: "s1", command: "sleep 10", status: "running", metadata: { background: true } },
+  ] as never);
+  assert.equal(adapted.complete, true);
+  assert.equal(adapted.messages.length, 1);
+  assert.match(JSON.stringify(adapted.messages[0]), /\/repo\/sub/);
+});
+
+test("long previous summary adds compression nudge, paths relativize, combined budget tightens recent context, and overflow retries compactly", async () => {
+  assert.equal(DEFAULT_MAX_RECENT_TOKENS, 24_000);
+  const longPrev = `## 1. Primary Goal\n${"x".repeat(12_500)}`;
+  const cp = buildCheckpoint({
+    userTexts: [],
+    previousSummary: longPrev,
+    readFiles: ["/repo/src/a.ts", "/outside/b.ts"],
+    modifiedFiles: ["/repo/src/c.ts"],
+    transcript: "[User]: next",
+  }, noGit, { rootDir: "/repo" });
+  assert.ok(cp.prompt.includes(LONG_SUMMARY_NUDGE));
+  assert.ok(cp.appendix.includes("src/a.ts"));
+  assert.ok(!cp.appendix.includes("/repo/src/a.ts"));
+  assert.ok(cp.appendix.includes("/outside/b.ts"));
+
+  // Combined budget: a large summary shrinks the allowed recent context.
+  const longSummary = `${"s".repeat(48_000)}${formatFileOperationsXml({ recentSummarized: true })}`;
+  const turns = Array.from({ length: 40 }, (_, i) => `[User]: ${"u".repeat(1_000)} ${i}`).join("\n");
+  const msg = checkpointMessage(longSummary, turns);
+  const req = [msg];
+  assert.equal(trimRecentContext(req as never, 16_000), 1);
+  const trimmedText = (req[0] as { content: { text: string }[] }).content[0]!.text;
+  assert.ok(trimmedText.length < longSummary.length + 34_000);
+
+  // Stateless overflow retry uses compact transcript (omits reasoning).
+  const prompts: string[] = [];
+  const hook = await load(async (input) => {
+    prompts.push(input.prompt);
+    if (prompts.length === 1) throw new Error("context length exceeded");
+    return { text: SIX_SECTIONS };
+  });
+  const ev = compactionEvent();
+  ev.messages = [
+    user("Debug it"),
+    { role: "assistant", content: [{ type: "reasoning", text: "SECRET_REASONING_BLOCK" }, { type: "text", text: "Checking" }] },
+  ] as never;
+  await hook(ev);
+  assert.equal(prompts.length, 2);
+  assert.ok(prompts[0]!.includes("SECRET_REASONING_BLOCK"));
+  assert.ok(!prompts[1]!.includes("SECRET_REASONING_BLOCK"));
+  assert.ok(ev.result);
 });
