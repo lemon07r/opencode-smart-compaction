@@ -10,7 +10,7 @@ import { createModelLimits } from "../src/model-limits.ts";
 import { getGitEngineeringState } from "../src/git-state.ts";
 import { parseCheckpoint, readSessionFacts, summarizesRecent } from "../src/session.ts";
 import { extractProtectedFacts, formatFileOperationsXml, LONG_SUMMARY_NUDGE } from "../src/prompt.ts";
-import { adaptKeptMessages, boundRecent, DEFAULT_MAX_RECENT_TOKENS, keptMessages, RECENT_OMITTED_NOTE, trimRecentContext } from "../src/recent.ts";
+import { adaptKeptMessages, boundRecent, DEFAULT_MAX_RECENT_TOKENS, keptMessages, RECENT_OMITTED_NOTE, shortenToolSections, trimRecentContext } from "../src/recent.ts";
 import { carriedSubagents, carriedSubagentsVerified, extractCompletedSubagentIDs, formatSubagent, isSessionFinished, runningSubagents } from "../src/subagents.ts";
 import plugin from "../src/index.ts";
 import { createThresholdWatcher } from "../src/threshold.ts";
@@ -94,7 +94,7 @@ test("carried-over file lists keep only the most recently used paths", () => {
     call("1", "read", { path: "/repo/new.ts" }),
     call("2", "read", { path: "/repo/old-00.ts" }),
   ] as unknown as Messages);
-  assert.equal(facts.readFiles.length, 40);
+  assert.equal(facts.readFiles.length, 20);
   assert.ok(facts.readFiles.includes("/repo/new.ts"), "a newly read file is kept");
   assert.ok(facts.readFiles.includes("/repo/old-00.ts"), "re-reading a file makes it recent again");
   assert.ok(!facts.readFiles.includes("/repo/old-01.ts"), "the oldest carried-over paths are dropped");
@@ -103,7 +103,7 @@ test("carried-over file lists keep only the most recently used paths", () => {
   const appendix = buildCheckpoint(facts, noGit).appendix;
   const next = readSessionFacts([
     checkpointMessage(`latest checkpoint${appendix}`),
-    ...Array.from({ length: 39 }, (_, i) => call(`n${i}`, "read", { path: `/repo/a-${String(i).padStart(2, "0")}.ts` })),
+    ...Array.from({ length: 19 }, (_, i) => call(`n${i}`, "read", { path: `/repo/a-${String(i).padStart(2, "0")}.ts` })),
   ] as unknown as Messages);
   assert.deepEqual(next.readFiles.slice(0, 1), ["/repo/old-00.ts"], "the most recently used carried path survives");
   assert.ok(!next.readFiles.includes("/repo/new.ts"), "an older path is evicted even though it sorts first");
@@ -1469,8 +1469,28 @@ test("adaptKeptMessages supports 2.4+ switched events and skips background shell
   assert.match(JSON.stringify(adapted.messages[0]), /\/repo\/sub/);
 });
 
+test("oversized recent context shortens old tool output before dropping turns, and never user or assistant text", () => {
+  const user = `[User]: ${"please ".repeat(400)}`;
+  const say = `[Assistant]: ${"because ".repeat(400)}`;
+  const calls = Array.from({ length: 12 }, (_, i) => `[Assistant tool call]: shell({"command":"run ${i}"})\n[Tool result]: start ${i}\n${"log 😀\n".repeat(1_000)}end ${i}`);
+  const recent = [user, say, ...calls].join("\n");
+  const short = shortenToolSections(recent);
+  assert.ok(short.startsWith(`${user}\n${say}\n`), "conversation text is untouched");
+  for (let i = 0; i < 12; i++) assert.ok(short.includes(`start ${i}\n`) && short.includes(`end ${i}`), `call ${i} keeps both ends`);
+  assert.equal(shortenToolSections(short), short, "idempotent");
+  assert.ok(short.isWellFormed());
+  // Whole turns that a plain cut would drop now fit.
+  const summary = `s${formatFileOperationsXml({ recentSummarized: true })}`;
+  const messages = [checkpointMessage(summary, recent)];
+  assert.equal(trimRecentContext(messages as never, 12_000), 1);
+  const text = (messages[0] as { content: { text: string }[] }).content[0]!.text;
+  assert.ok(text.includes("please please") && !text.includes(RECENT_OMITTED_NOTE));
+  // A block that already fits is left alone, long sections included.
+  assert.equal(trimRecentContext([checkpointMessage(summary, recent)] as never, 100_000), 0);
+});
+
 test("long previous summary adds compression nudge, paths relativize, combined budget tightens recent context, and overflow retries compactly", async () => {
-  assert.equal(DEFAULT_MAX_RECENT_TOKENS, 24_000);
+  assert.equal(DEFAULT_MAX_RECENT_TOKENS, 12_000);
   const longPrev = `## 1. Primary Goal\n${"x".repeat(12_500)}`;
   const cp = buildCheckpoint({
     userTexts: [],

@@ -33,7 +33,7 @@ const RECENT_MESSAGES = 14;
 const LARGE_ARGUMENT_CHARS = 1_200;
 const LARGE_ARGUMENT_KEYS = /^(?:content|text|oldText|newText|oldString|newString|patch|patchText|input|data)$/i;
 // The appended file lists carry over across compactions; keep only the most recently used paths so they stay bounded.
-const MAX_READ_FILES = 40;
+const MAX_READ_FILES = 20;
 const MAX_MODIFIED_FILES = 60;
 
 /** Moves a path to the most-recent end of an insertion-ordered set. */

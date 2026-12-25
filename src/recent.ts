@@ -14,12 +14,21 @@ import type { ContextMessage } from "./subagents.ts";
 
 type Message = SessionCompaction["messages"][number];
 
-export const DEFAULT_MAX_RECENT_TOKENS = 24_000;
+export const DEFAULT_MAX_RECENT_TOKENS = 12_000;
 /** OpenCode estimates tokens as characters divided by four; the bound uses the same measure. */
 const CHARS_PER_TOKEN = 4;
 export const RECENT_OMITTED_NOTE = "[Earlier turns of this recent context are omitted here; the summary above covers them.]";
 // The labels that start a turn in OpenCode's serialized recent context. A cut never starts on a tool result.
 const TURN_START = /\n(?=\[(?:User|Assistant|Assistant reasoning|Assistant tool call|Synthetic context|Shell)\]: |\[Skill activated: [^\]\n]*\]\n)/g;
+
+// Sections of the serialized recent context whose text is tool traffic. The summary covers it and the agent can
+// re-read a file or rerun a command, so long sections are shortened before whole turns are dropped.
+const SECTION_START = /^(?=\[(?:User|Assistant|Assistant reasoning|Assistant tool call|Tool result|Tool error|Synthetic context|Shell|Skill activated: [^\]\n]*|Attached [^\]\n]*)\])/m;
+const TOOL_SECTION = /^\[(?:Assistant tool call|Tool result|Tool error|Shell)\]: /;
+/** The newest tool sections keep more text, because the next step usually depends on them. */
+const NEWEST_TOOL_SECTIONS = 6;
+const NEWEST_SECTION_CHARS = 6_000;
+const OLDER_SECTION_CHARS = 1_200;
 
 /** Plugin option `maxRecentTokens`: the recent-context bound in tokens, or 0 to keep it whole and skip the summary of it. */
 export function readMaxRecentTokens(options: Readonly<Record<string, unknown>>): number {
@@ -133,6 +142,27 @@ export function adaptKeptMessages(stored: readonly ContextMessage[]): { messages
   return { messages, complete };
 }
 
+/** Keeps the beginning and end of a section within `limit` characters, so shortening it again changes nothing. */
+function shortenSection(section: string, limit: number): string {
+  if (section.length <= limit) return section;
+  const note = `\n[... ${section.length - limit}+ characters omitted ...]\n`;
+  const half = Math.floor((limit - note.length) / 2);
+  // A cut can split a surrogate pair, which some providers reject.
+  return (section.slice(0, half) + note + section.slice(-half)).toWellFormed();
+}
+
+/** Shortens long tool calls and outputs in a serialized recent context; user and assistant text is left whole. */
+export function shortenToolSections(recent: string): string {
+  const sections = recent.split(SECTION_START);
+  let newer = 0;
+  for (let index = sections.length - 1; index >= 0; index--) {
+    if (!TOOL_SECTION.test(sections[index]!)) continue;
+    sections[index] = shortenSection(sections[index]!, newer < NEWEST_TOOL_SECTIONS ? NEWEST_SECTION_CHARS : OLDER_SECTION_CHARS);
+    newer++;
+  }
+  return sections.join("");
+}
+
 /** The newest part of a serialized recent context that fits `maxChars`, starting at a turn, or undefined if it fits. */
 export function boundRecent(recent: string, maxChars: number): string | undefined {
   const budget = Math.max(0, Math.floor(maxChars));
@@ -179,8 +209,11 @@ export function trimRecentContext(messages: Message[], maxTokens: number): numbe
         Math.max(Math.min(4_000, maxTokens), maxTokens - Math.max(0, summaryTokens - 4_000)),
       );
       const bodyStart = recentStart + RECENT_OPEN.length;
-      const bounded = boundRecent(part.text.slice(bodyStart, recentEnd), effectiveMaxTokens * CHARS_PER_TOKEN);
-      if (bounded === undefined) return part;
+      const body = part.text.slice(bodyStart, recentEnd);
+      const maxChars = effectiveMaxTokens * CHARS_PER_TOKEN;
+      if (body.length <= maxChars) return part;
+      const shortened = shortenToolSections(body);
+      const bounded = boundRecent(shortened, maxChars) ?? shortened;
       trimmed++;
       return withFields(part, { text: part.text.slice(0, bodyStart) + bounded + part.text.slice(recentEnd) });
     });

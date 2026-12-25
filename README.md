@@ -20,7 +20,7 @@ It started as a port of the Smart Compaction extension in [shariq-pi-extensions]
 | --- | --- | --- |
 | Summary format | Seven-heading template; accepted when any heading appears | Six numbered sections, all required in order, with content after the resume anchor |
 | Identifiers | Whatever the model remembers | Protected SHAs, UUIDs, URLs, and IPs restored verbatim |
-| Files | Up to 15 "relevant files" chosen by the model | Every file read or changed through tools, carried across compactions (40 read, 60 changed, most recent kept) |
+| Files | Up to 15 "relevant files" chosen by the model | Every file read or changed through tools, carried across compactions (20 read, 60 changed, most recent kept) |
 | Git state | Not included | Dirty files, lockfile and generated-asset changes, and a bounded diff including untracked previews |
 | Shells and subagents | Not included | Running ones listed, so they aren't duplicated or polled |
 | Prompt cache | Reused (whole conversation) | Reused when warm; otherwise a bounded transcript |
@@ -93,7 +93,7 @@ OpenCode installs it from npm on the next start. It needs OpenCode 2.0.26 or lat
 - `thresholdMode`: `hybrid` (default, whichever comes first), `percent`, `hard`, or `off` to leave timing to OpenCode alone. After each model step, the plugin compares the context that step used with the threshold and, once it is reached, requests a compaction, which OpenCode runs before the next step.
 - `thresholdPercent` (default `95`) and `hardLimitTokens` (default `600000`).
 - `cacheReuse` (default `true`): try the cached path first. Set `false` to always use the bounded transcript.
-- `maxRecentTokens` (default `40000`): maximum recent-context size in each request, estimated as characters divided by four. Keeps the newest turns, with an omission note, and prefers a turn boundary. Only checkpoints marked as covering those turns are shortened, and the cut is deterministic, so it doesn't break the prompt cache. Set `0` to disable trimming and the extra summary coverage of kept turns.
+- `maxRecentTokens` (default `12000`): maximum recent-context size in each request, estimated as characters divided by four. When the kept turns are larger, long tool calls and outputs are shortened to their beginning and end first (the newest six keep the most); if that isn't enough, the oldest turns are dropped with a note. User and assistant text is never shortened. Only checkpoints marked as covering those turns are shortened, and the cut is deterministic, so it doesn't break the prompt cache. Set `0` to disable trimming and the extra summary coverage of kept turns.
 
 OpenCode's own automatic compaction still runs at the model window minus `compaction.buffer` (15% of the window by default since OpenCode 2.1, 10% before), and it fires first when that is lower than the plugin's threshold. For the 95% threshold to apply, set `compaction.buffer` below 5% of your smallest model window; `8000` works for windows of 200,000 tokens and up. OpenCode's own trigger then remains a backstop. Other compaction settings:
 
