@@ -1532,7 +1532,7 @@ test("oversized recent context shortens old tool output before dropping turns, a
   // Whole turns that a plain cut would drop now fit.
   const summary = `s${formatFileOperationsXml({ recentSummarized: true })}`;
   const messages = [checkpointMessage(summary, recent)];
-  assert.equal(trimRecentContext(messages as never, 12_000), 1);
+  assert.equal(trimRecentContext(messages as never, DEFAULT_MAX_RECENT_TOKENS), 1);
   const text = (messages[0] as { content: { text: string }[] }).content[0]!.text;
   assert.ok(text.includes("please please") && !text.includes(RECENT_OMITTED_NOTE));
   // A block that already fits is left alone, long sections included.
@@ -1540,7 +1540,7 @@ test("oversized recent context shortens old tool output before dropping turns, a
 });
 
 test("long previous summary adds compression nudge, paths relativize, combined budget tightens recent context, and overflow retries compactly", async () => {
-  assert.equal(DEFAULT_MAX_RECENT_TOKENS, 12_000);
+  assert.equal(DEFAULT_MAX_RECENT_TOKENS, 20_000);
   const longPrev = `## 1. Primary Goal\n${"x".repeat(12_500)}`;
   const cp = buildCheckpoint({
     userTexts: [],

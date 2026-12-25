@@ -14,7 +14,7 @@ import type { ContextMessage } from "./subagents.ts";
 
 type Message = SessionCompaction["messages"][number];
 
-export const DEFAULT_MAX_RECENT_TOKENS = 12_000;
+export const DEFAULT_MAX_RECENT_TOKENS = 20_000;
 /** OpenCode estimates tokens as characters divided by four; the bound uses the same measure. */
 const CHARS_PER_TOKEN = 4;
 export const RECENT_OMITTED_NOTE = "[Earlier turns of this recent context are omitted here; the summary above covers them.]";
