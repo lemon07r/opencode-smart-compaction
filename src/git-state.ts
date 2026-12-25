@@ -77,7 +77,8 @@ function truncatePatch(text: string, files: DirtyFileState[], diffStat = ""): st
   if (text.length + inventoryBlock.length <= DIRTY_PATCH_CHARS) return `${inventoryBlock}\n${text}`;
 
   const statBlock = diffStat.trim() ? `## Diff stat\n${diffStat.trim()}\n\n` : "";
-  const headerBlock = `${inventoryBlock}\n${statBlock}`;
+  // The stat is optional: leave it out when it would push the header and its notice past the budget.
+  const headerBlock = inventoryBlock.length + statBlock.length + 121 <= DIRTY_PATCH_CHARS ? `${inventoryBlock}\n${statBlock}` : `${inventoryBlock}\n`;
   const chunks = text.split(/(?=^diff --git )/m).filter((chunk) => chunk.trim());
   const remaining = Math.max(0, DIRTY_PATCH_CHARS - headerBlock.length - 80);
   if (chunks.length === 0 || remaining === 0) {

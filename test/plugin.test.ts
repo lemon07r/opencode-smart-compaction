@@ -12,7 +12,7 @@ import { parseCheckpoint, readSessionFacts, summarizesRecent } from "../src/sess
 import { extractProtectedFacts, formatFileOperationsXml, LONG_SUMMARY_NUDGE } from "../src/prompt.ts";
 import { adaptKeptMessages, boundRecent, DEFAULT_MAX_RECENT_TOKENS, keptMessages, RECENT_OMITTED_NOTE, shortenToolSections, trimRecentContext } from "../src/recent.ts";
 import { carriedSubagents, carriedSubagentsVerified, extractCompletedSubagentIDs, formatSubagent, isSessionFinished, runningSubagents } from "../src/subagents.ts";
-import plugin from "../src/index.ts";
+import plugin, { isFatalGenerationError } from "../src/index.ts";
 import { createThresholdWatcher } from "../src/threshold.ts";
 
 const SHA = "1234567890abcdef1234567890abcdef12345678";
@@ -471,6 +471,56 @@ test("threshold checks discard token usage when compaction changes during a mode
     handle({ type: "session.step.ended", data: { sessionID: "ses_race", tokens } } as never);
     await new Promise((done) => setImmediate(done));
     assert.deepEqual(compacted, outcome === "failed" ? [] : ["ses_race"], "fresh steps still compact unless the last compaction failed");
+  }
+});
+
+test("a rejected compaction request is not retried on every step", async () => {
+  let requests = 0;
+  const warnings: string[] = [];
+  const handle = createThresholdWatcher({
+    model: { list: async () => ({ data: [{ providerID: "p", id: "m", limit: { input: 100, context: 100 } }] }) },
+    session: { compact: async () => { requests++; throw new Error("rejected"); } },
+  } as never, { mode: "percent", percent: 95, hardLimitTokens: 600_000 }, (warning) => warnings.push(warning));
+  const step = async () => {
+    handle({ type: "session.step.started", data: { sessionID: "ses_r", model: { providerID: "p", id: "m" } } } as never);
+    handle({ type: "session.step.ended", data: { sessionID: "ses_r", tokens: { input: 99, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } } } as never);
+    await new Promise((done) => setImmediate(done));
+  };
+  await step();
+  await step();
+  assert.equal(requests, 1);
+  assert.equal(warnings.length, 1);
+  handle({ type: "session.compaction.ended", data: { sessionID: "ses_r" } } as never);
+  await step();
+  assert.equal(requests, 2, "a later successful compaction re-arms the threshold");
+});
+
+test("permission, quota, and cancellation messages without a status stop further attempts", () => {
+  for (const message of ["Request canceled", "Request cancelled", "Permission denied", "Quota exceeded", "You exceeded your current quota"]) {
+    assert.equal(isFatalGenerationError(new Error(message)), true, message);
+  }
+  for (const message of ["429 rate limited", "server overloaded", "connection reset"]) {
+    assert.equal(isFatalGenerationError(new Error(message)), false, message);
+  }
+});
+
+test("a long file inventory with a diff stat stays inside the diff budget", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "smart-compaction-"));
+  try {
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: root });
+    git("init", "-q");
+    git("config", "user.email", "t@example.com");
+    git("config", "user.name", "Test");
+    const names = Array.from({ length: 70 }, (_, i) => `${"n".repeat(100)}-${String(i).padStart(2, "0")}.ts`);
+    for (const name of names) fs.writeFileSync(path.join(root, name), "a\n");
+    git("add", ".");
+    git("commit", "-qm", "init");
+    for (const name of names) fs.writeFileSync(path.join(root, name), "changed line\n".repeat(20));
+    const { patch } = await getGitEngineeringState(root);
+    assert.ok(patch.includes(names[69]!));
+    assert.ok(patch.length <= 8_000, `patch is ${patch.length} characters`);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
 

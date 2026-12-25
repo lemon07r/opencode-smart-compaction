@@ -65,7 +65,7 @@ export function isContextOverflowError(error: unknown): boolean {
 export function isFatalGenerationError(error: unknown): boolean {
   const message = (error instanceof Error ? error.message : String(error)).toLowerCase();
   if (message.includes("invalid_request") && /reasoning|effort|budget/.test(message)) return false;
-  return /aborted|cancelled|\b40[123]\b|unauthorized|invalid_api_key|authentication|forbidden|insufficient_quota|billing/.test(message);
+  return /aborted|cancell?ed|\b40[123]\b|unauthorized|invalid_api_key|authentication|forbidden|permission denied|insufficient_quota|quota exceeded|exceeded your (?:current )?quota|billing/.test(message);
 }
 
 /**
