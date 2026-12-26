@@ -106,10 +106,10 @@ export default {
         const adapted = kept === undefined ? undefined : adaptKeptMessages(kept);
         const sourceMessages = adapted ? [...event.messages, ...adapted.messages] : event.messages;
         const coverage = kept && coveredRecent(kept);
-        const facts = readSessionFacts(sourceMessages);
-        if (!facts.transcript.trim()) return;
         const session = await ctx.session.get({ sessionID: event.sessionID });
         const rootDir = session.location.directory || ctx.location.directory;
+        const facts = readSessionFacts(sourceMessages, { rootDir });
+        if (!facts.transcript.trim()) return;
         const git = await getSessionGitState(rootDir, facts.workDirs);
         const carriedVerified = carriedSubagentsVerified(facts.previousSummary);
         const messageTexts = event.messages.flatMap((message) =>
@@ -151,12 +151,12 @@ export default {
         }
         const subagentLines = activeSubagents.map(formatSubagent);
         // Stored messages tell the user's own words from injected ones, which share the user role in the request.
-        const typed = context
-          ? context.flatMap((message) => (message.type === "user" ? [message.text] : []))
-          : facts.userTexts.filter((text) => !text.startsWith("<"));
+        const uninjected = facts.userTexts.filter((text) => !text.startsWith("<"));
+        const typed = context ? context.flatMap((message) => (message.type === "user" ? [message.text] : [])) : uninjected;
         const userMessages = mergeUserMessages(carriedUserMessages(facts.previousSummary), facts.recentUserTexts, typed);
         const stateArgs = {
           userMessages: formatUserMessages(userMessages, maxUserMessageTokens),
+          userTexts: [...userMessages, ...uninjected],
           backgroundProcesses: shells.running(event.sessionID),
           runningSubagents: subagentLines,
           subagentsVerified: context !== undefined,
@@ -266,7 +266,7 @@ export default {
           );
           if (res === "ok") return;
           if (res === "overflow") {
-            compactCheckpoint ??= buildCheckpoint(readSessionFacts(sourceMessages, { compact: true }), git, stateArgs);
+            compactCheckpoint ??= buildCheckpoint(readSessionFacts(sourceMessages, { compact: true, rootDir }), git, stateArgs);
             if ((await attempt("stateless", model, compactCheckpoint.prompt, compactCheckpoint, () =>
               generateText({ prompt: compactCheckpoint!.prompt, model }),
             )) === "ok") {

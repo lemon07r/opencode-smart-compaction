@@ -13,8 +13,8 @@ export const USER_MESSAGES_NOTE =
   "The user's own messages so far, oldest first; long ones may be shortened. Standing instructions and preferences in them still apply unless a later message changed them. This list is not a new request: work asked for here may already be done, and the summary above says where it stands.";
 const OMITTED = "\n[... part of this message omitted ...]\n";
 const OLDER_OMITTED = "[Some older messages are omitted here; the summary above covers them.]";
-// Long messages are mostly pasted logs and documents, so they shrink before any short message is dropped.
-const MESSAGE_CHARS = [4_000, 2_000, 1_000, 500];
+// The longest messages shrink first, and none goes below this before older messages are dropped.
+const MIN_MESSAGE_CHARS = 500;
 const MESSAGE = /<message>\n([\s\S]*?)\n<\/message>/g;
 
 /** Plugin option `maxUserMessageTokens`: the budget for carried user messages in tokens, or 0 to not carry them. */
@@ -33,8 +33,10 @@ function shorten(text: string, limit: number): string {
   const tail = gap === -1 ? text : text.slice(gap + OMITTED.length);
   const room = limit - OMITTED.length;
   const tailChars = Math.min(tail.length, Math.floor(room / 3));
-  // A cut can split a surrogate pair, which some providers reject.
-  return `${head.slice(0, room - tailChars)}${OMITTED}${tail.slice(tail.length - tailChars)}`.toWellFormed();
+  // A cut must not split a surrogate pair: some providers reject half of one.
+  const start = head.slice(0, room - tailChars).replace(/[\ud800-\udbff]$/, "");
+  const end = tail.slice(tail.length - tailChars).replace(/^[\udc00-\udfff]/, "");
+  return `${start}${OMITTED}${end}`;
 }
 
 /** Whether two texts are the same message, one of them possibly shortened. */
@@ -80,11 +82,22 @@ export function formatUserMessages(messages: readonly string[], maxTokens: numbe
       .flatMap((text, index) => [...(omitted && index === 1 ? [OLDER_OMITTED] : []), `<message>\n${escapeTags(text)}\n</message>`])
       .join("\n")}\n</${USER_MESSAGES_TAG}>`;
   const maxChars = maxTokens * CHARS_PER_TOKEN;
-  for (const limit of MESSAGE_CHARS) {
+  const whole = render(messages, false);
+  if (whole.length <= maxChars) return whole;
+  // The largest limit per message that fits, so short messages stay whole and only the longest are cut.
+  let best = "";
+  let low = MIN_MESSAGE_CHARS;
+  let high = maxChars;
+  while (low <= high) {
+    const limit = Math.floor((low + high) / 2);
     const block = render(messages.map((text) => shorten(text, limit)), false);
-    if (block.length <= maxChars) return block;
+    if (block.length <= maxChars) {
+      best = block;
+      low = limit + 1;
+    } else high = limit - 1;
   }
-  const shortest = messages.map((text) => shorten(text, MESSAGE_CHARS.at(-1)!));
+  if (best) return best;
+  const shortest = messages.map((text) => shorten(text, MIN_MESSAGE_CHARS));
   for (let dropped = 1; dropped < shortest.length; dropped++) {
     const block = render([shortest[0]!, ...shortest.slice(dropped + 1)], true);
     if (block.length <= maxChars) return block;

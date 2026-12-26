@@ -6,6 +6,7 @@
 
 import type { SessionCompaction } from "@opencode/plugin/promise/session";
 import { createHash } from "node:crypto";
+import { homedir } from "node:os";
 import * as path from "node:path";
 import { formatFileOperationsXml, type RecentCoverage } from "./prompt.ts";
 
@@ -37,6 +38,42 @@ const LARGE_ARGUMENT_KEYS = /^(?:content|text|oldText|newText|oldString|newStrin
 const MAX_READ_FILES = 20;
 const MAX_MODIFIED_FILES = 60;
 
+const DIRECTORY = String.raw`((?:"[^"\n]*"|'[^'\n]*'|[^\s;&|()<>"'])+)`;
+// Comments, heredocs, and other quoted text are matched only to skip them: a `cd` inside can belong to another host.
+const SHELL_TOKENS = new RegExp(
+  [
+    String.raw`(?<=^|\s)#[^\n]*`,
+    String.raw`(?<!<)<<-?[ \t]*(["']?)([A-Za-z_]\w*)\1[\s\S]*?(?:\n[ \t]*\2(?=\s|$)|$)`,
+    String.raw`(?<=(?:^|[;&|({\n]|\b(?:then|else|do))[ \t]*)(cd|pushd|popd)\b(?:[ \t]+${DIRECTORY})?`,
+    String.raw`\bgit[ \t]+-C[ \t]+${DIRECTORY}`,
+    String.raw`"(?:\\[\s\S]|[^"\\])*"|'[^']*'`,
+    String.raw`[()]`,
+  ].join("|"),
+  "g",
+);
+
+/** Directories a shell command changes into or points git at. Ones that depend on other variables are skipped. */
+export function commandDirectories(command: string, base: string): string[] {
+  const directories: string[] = [];
+  let current = base;
+  const subshells: string[] = [];
+  const pushed: string[] = [];
+  for (const [token, , , builtin, changed, git] of command.matchAll(SHELL_TOKENS)) {
+    if (token === "(") subshells.push(current);
+    else if (token === ")") current = subshells.pop() ?? current;
+    else if (builtin === "popd") current = pushed.pop() ?? current;
+    const written = builtin === "popd" ? undefined : (changed ?? git);
+    if (!written) continue;
+    const target = written.replace(/["']/g, "").replace(/^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/, () => homedir());
+    if (/^[-~]|[$`*?]/.test(target)) continue;
+    const directory = path.resolve(current, target);
+    directories.push(directory);
+    if (builtin === "pushd") pushed.push(current);
+    if (builtin) current = directory;
+  }
+  return directories;
+}
+
 /** Moves a path to the most-recent end of an insertion-ordered set. */
 function touchPath(paths: Set<string>, file: string): void {
   paths.delete(file);
@@ -55,7 +92,10 @@ export interface SessionFacts {
   previousSummary?: string;
   readFiles: string[];
   modifiedFiles: string[];
-  /** Directories the session ran commands or changed files in, oldest first; they can be outside its own directory. */
+  /**
+   * Directories the session ran commands or changed files in, oldest first; they can be outside its own directory.
+   * Commands usually name them with `cd`, so some may not exist.
+   */
   workDirs: string[];
   /** The conversation since the previous summary, including its verbatim recent context, as text. */
   transcript: string;
@@ -248,9 +288,12 @@ export const unescapeXml = (text: string) =>
     .replace(/&apos;/g, "'")
     .replace(/&amp;/g, "&");
 
-/** The text of a block the plugin appended to a previous checkpoint. */
+/** The text of a block the plugin appended to a previous checkpoint; the summary before it can quote the same tag. */
 export function appendedBlock(summary: string | undefined, name: string): string | undefined {
-  return summary?.match(new RegExp(`\\n${tag(name)}\\n([\\s\\S]*?)\\n${tag(name, true)}`))?.[1];
+  const opening = `\n${tag(name)}\n`;
+  const end = summary?.lastIndexOf(`\n${tag(name, true)}`) ?? -1;
+  const start = end === -1 ? -1 : summary!.lastIndexOf(opening, end - 1);
+  return start === -1 ? undefined : summary!.slice(start + opening.length, end);
 }
 
 /** A list the plugin appended to a previous checkpoint, so file activity and running subagents carry across compactions. */
@@ -273,8 +316,9 @@ function recentToolCalls(recent: string): Array<{ name: string; input: unknown }
   });
 }
 
-export function readSessionFacts(messages: readonly Message[], options?: { compact?: boolean }): SessionFacts {
+export function readSessionFacts(messages: readonly Message[], options?: { compact?: boolean; rootDir?: string }): SessionFacts {
   const compact = options?.compact ?? false;
+  const rootDir = options?.rootDir;
   const userTexts: string[] = [];
   let recentTexts: string[] = [];
   const lines: string[] = [];
@@ -310,19 +354,29 @@ export function readSessionFacts(messages: readonly Message[], options?: { compa
   const read = new Set(appendedList(previousSummary, "read-files"));
   const modified = new Set(appendedList(previousSummary, "touched-files"));
   const workDirs = new Set<string>();
+  // Tools resolve relative paths against the session's directory.
+  const absolute = (target: string) =>
+    path.isAbsolute(target) ? path.normalize(target) : rootDir ? path.resolve(rootDir, target) : undefined;
   const workedIn = (directory: string | undefined) => {
-    if (directory && path.isAbsolute(directory)) touchPath(workDirs, path.normalize(directory));
+    if (directory) touchPath(workDirs, directory);
   };
-  for (const file of [...appendedList(previousSummary, "uncommitted-dirty-files"), ...modified]) {
-    if (path.isAbsolute(file)) workedIn(path.dirname(file));
-  }
+  const workedOn = (file: string) => {
+    const target = absolute(file);
+    if (target) workedIn(path.dirname(target));
+  };
+  for (const file of [...appendedList(previousSummary, "uncommitted-dirty-files"), ...modified]) workedOn(file);
   const changed = (file: string) => {
     touchPath(modified, file);
-    if (path.isAbsolute(file)) workedIn(path.dirname(file));
+    workedOn(file);
   };
   for (const call of calls) {
     // A failed command still shows where the work happens.
-    if (call.name === "shell") workedIn(stringField(call.input, "workdir"));
+    if (call.name === "shell") {
+      const workdir = stringField(call.input, "workdir");
+      const base = workdir ? absolute(workdir) : rootDir;
+      if (workdir) workedIn(base);
+      for (const directory of commandDirectories(stringField(call.input, "command") ?? "", base ?? "/")) workedIn(directory);
+    }
     if (call.id !== undefined && failed.has(call.id)) continue;
     if (READ_TOOLS.has(call.name)) {
       const file = stringField(call.input, "path");

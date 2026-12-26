@@ -8,7 +8,7 @@ import { buildCheckpoint, completeSummary, isCompleteSummary, RETAINED_IDENTIFIE
 import { cacheReusePlan, createCacheTracker } from "../src/cache.ts";
 import { createModelLimits } from "../src/model-limits.ts";
 import { getGitEngineeringState, getSessionGitState } from "../src/git-state.ts";
-import { coveredChars, markedCoverage, parseCheckpoint, readSessionFacts, recentDigest } from "../src/session.ts";
+import { commandDirectories, coveredChars, markedCoverage, parseCheckpoint, readSessionFacts, recentDigest } from "../src/session.ts";
 import { extractProtectedFacts, formatFileOperationsXml, LONG_SUMMARY_NUDGE } from "../src/prompt.ts";
 import { createPrefixStore } from "../src/prefix.ts";
 import { adaptKeptMessages, boundRecent, coveredRecent, DEFAULT_MAX_RECENT_TOKENS, keptMessages, RECENT_OMITTED_NOTE, shortenToolSections, trimRecentContext } from "../src/recent.ts";
@@ -461,7 +461,8 @@ test("threshold checks discard token usage when compaction changes during a mode
     const warnings: string[] = [];
     const handle = createThresholdWatcher({
       model: { list: () => promise },
-      session: { compact: async ({ sessionID }: { sessionID: string }) => { compacted.push(sessionID); } },
+      location: { directory: "/p" },
+      session: { get: async () => ({ location: { directory: "/p" } }), compact: async ({ sessionID }: { sessionID: string }) => { compacted.push(sessionID); } },
     } as never, { mode: "percent", percent: 95, hardLimitTokens: 600_000 }, (warning) => warnings.push(warning));
     const tokens = { input: 99, output: 0, reasoning: 0, cache: { read: 0, write: 0 } };
     handle({ type: "session.step.started", data: { sessionID: "ses_race", model: { providerID: "p", id: "m" } } } as never);
@@ -484,7 +485,8 @@ test("a rejected compaction request is not retried on every step", async () => {
   const warnings: string[] = [];
   const handle = createThresholdWatcher({
     model: { list: async () => ({ data: [{ providerID: "p", id: "m", limit: { input: 100, context: 100 } }] }) },
-    session: { compact: async () => { requests++; throw new Error("rejected"); } },
+    location: { directory: "/p" },
+    session: { get: async () => ({ location: { directory: "/p" } }), compact: async () => { requests++; throw new Error("rejected"); } },
   } as never, { mode: "percent", percent: 95, hardLimitTokens: 600_000 }, (warning) => warnings.push(warning));
   const step = async () => {
     handle({ type: "session.step.started", data: { sessionID: "ses_r", model: { providerID: "p", id: "m" } } } as never);
@@ -498,6 +500,51 @@ test("a rejected compaction request is not retried on every step", async () => {
   handle({ type: "session.compaction.ended", data: { sessionID: "ses_r" } } as never);
   await step();
   assert.equal(requests, 2, "a later successful compaction re-arms the threshold");
+});
+
+test("a failed session lookup is retried on the next step", async () => {
+  let lookups = 0;
+  let requests = 0;
+  const warnings: string[] = [];
+  const handle = createThresholdWatcher({
+    location: { directory: "/p" },
+    model: { list: async () => ({ data: [{ providerID: "p", id: "m", limit: { input: 100, context: 100 } }] }) },
+    session: { get: async () => { if (++lookups === 1) throw new Error("offline"); return { location: { directory: "/p" } }; }, compact: async () => { requests++; } },
+  } as never, { mode: "percent", percent: 95, hardLimitTokens: 600_000 }, (warning) => warnings.push(warning));
+  for (let step = 0; step < 2; step++) {
+    handle({ type: "session.step.started", data: { sessionID: "ses_l", model: { providerID: "p", id: "m" } } } as never);
+    handle({ type: "session.step.ended", data: { sessionID: "ses_l", tokens: { input: 99, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } } } as never);
+    await new Promise((done) => setImmediate(done));
+  }
+  assert.equal(warnings.length, 1);
+  assert.equal(requests, 1);
+});
+
+test("only the plugin copy for the session's own directory requests compaction, even when another loads late", async () => {
+  const requests: string[] = [];
+  const copy = (directory: string) => createThresholdWatcher({
+    location: { directory },
+    model: { list: async () => ({ data: [{ providerID: "p", id: "m", limit: { input: 100, context: 100 } }] }) },
+    session: { get: async () => ({ location: { directory: "/own" } }), compact: async () => { requests.push(directory); } },
+  } as never, { mode: "percent", percent: 95, hardLimitTokens: 600_000 }, assert.fail);
+  const copies = [copy("/own")];
+  const send = async (type: string, data: Record<string, unknown> = {}) => {
+    for (const handle of copies) handle({ type, data: { sessionID: "ses_m", ...data } } as never);
+    await new Promise((done) => setImmediate(done));
+  };
+  const step = async () => {
+    await send("session.step.started", { model: { providerID: "p", id: "m" } });
+    await send("session.step.ended", { tokens: { input: 99, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } });
+  };
+  await step();
+  // Another project opens while the request is pending; its copy sees only the next step.
+  copies.push(copy("/other"));
+  await step();
+  assert.deepEqual(requests, ["/own"]);
+  await send("session.compaction.started");
+  await send("session.compaction.ended");
+  await step();
+  assert.deepEqual(requests, ["/own", "/own"], "the owner keeps working after a compaction");
 });
 
 test("permission, quota, and cancellation messages without a status stop further attempts", () => {
@@ -1705,6 +1752,9 @@ test("git state comes from the repositories the session worked in when its own d
     assert.deepEqual((await getSessionGitState(session, [clean])).files, []);
     assert.equal((await getSessionGitState(session, [clean])).available, true);
     assert.equal((await getSessionGitState(session, [session])).available, false);
+    const lookedInto = ["c1", "c2", "c3"].map((name) => repo(name, false));
+    assert.deepEqual((await getSessionGitState(session, [one, ...lookedInto])).files.map((file) => file.path), [path.join(one, "src/new.ts")],
+      "clean repositories visited later don't hide the changed one");
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }
@@ -1720,6 +1770,38 @@ test("work directories come from shell workdirs and changed files, newest last, 
     call("4", "shell", { command: "ls", workdir: "/repo" }),
   ] as unknown as Messages);
   assert.deepEqual(facts.workDirs, ["/old", "/recent", "/other/src", "/repo"]);
+});
+
+test("work directories come from cd and git -C, resolved like the shell would", () => {
+  const home = os.homedir();
+  const directories = (command: string) => commandDirectories(command, "/s");
+  assert.deepEqual(directories("cd ~/a && cd b; git status"), [`${home}/a`, `${home}/a/b`]);
+  assert.deepEqual(directories('S=1; cd "$HOME/my dir"; ls'), [`${home}/my dir`]);
+  assert.deepEqual(directories('cd "$HOME"/x/"a b"'), [`${home}/x/a b`]);
+  assert.deepEqual(directories("(cd wt/vera && cargo test) | tail\ngit -C b log; pushd c; popd; cd d"), ["/s/wt/vera", "/s/b", "/s/c", "/s/d"]);
+  assert.deepEqual(directories("ssh host 'cd ~/repo && git -C /x status'; echo \"; cd /q\" # it's; cd /c\npython3 - <<'E'\ncd /h\nE\ncd real"), ["/s/real"]);
+  assert.deepEqual(directories("git -C ../other status; if true; then cd /abs; fi"), ["/other", "/abs"]);
+  assert.deepEqual(directories("cd $W; cd -; cd ~bob/x; git -C $(pwd) log; echo abcd efg; cd"), []);
+  const facts = readSessionFacts([
+    checkpointMessage(`s\n\n${open("touched-files")}\nsub/old.ts\n${close("touched-files")}`, '[Assistant tool call]: shell({"command":"cd kept && ls"})\n[Tool result]: ok'),
+    call("1", "shell", { command: "cd ~/repo && make" }),
+    call("2", "edit", { path: "vera/src/x.rs" }),
+    call("3", "shell", { command: "cd crates && ls", workdir: "vera" }),
+  ] as unknown as Messages, { rootDir: "/s" });
+  assert.deepEqual(facts.workDirs, ["/s/sub", "/s/kept", `${home}/repo`, "/s/vera/src", "/s/vera", "/s/vera/crates"]);
+});
+
+test("identifiers in background reports aren't treated as the user's", async () => {
+  const report = `<background-result kind="subagent">${Array.from({ length: 30 }, (_, i) => `https://example.com/${i}`).join(" ")}</background-result>`;
+  const event = compactionEvent();
+  event.messages = [user(`Ship ${SHA}`), user(report)] as never;
+  await (await load(async () => ({ text: SIX_SECTIONS }), [], [
+    { id: "u1", type: "user", text: `Ship ${SHA}` },
+    { id: "s1", type: "synthetic", text: report },
+  ]))(event);
+  const summary = semanticSummary(event.result!.summary);
+  assert.ok(summary.includes(SHA));
+  assert.ok(!summary.includes("https://example.com/"));
 });
 
 test("the user's own messages survive repeated compactions verbatim, without injected ones", async () => {
@@ -1768,6 +1850,22 @@ test("carried user messages shrink long pastes first and drop old ones last, alw
   assert.equal(tight.at(-1), short.at(-1));
   assert.ok(tight.length < 41);
   assert.equal(formatUserMessages(["x"], 1), "");
+});
+
+test("a long request is carried whole while the budget has room, and cut only as much as needed", () => {
+  const brief = `Goal\n${"requirement line\n".repeat(700)}end`;
+  assert.deepEqual(carriedUserMessages(`s${formatUserMessages([brief, "and be careful"], 6_000)}`), [brief, "and be careful"]);
+  const block = formatUserMessages([brief, brief.replace("Goal", "Later")], 4_000);
+  assert.ok(block.length <= 16_000 && block.length > 15_000, `uses the budget: ${block.length}`);
+  // The user can talk about the plugin's own markup, and so can the model's summary.
+  const quoted = `s\n<user-messages>\nan example${formatUserMessages([brief], 6_000)}`;
+  assert.deepEqual(carriedUserMessages(quoted), [brief]);
+  for (let limit = 500; limit < 512; limit++) {
+    const emoji = "😀".repeat(2_000);
+    const carried = carriedUserMessages(`s${formatUserMessages(["Goal", `${"x".repeat(limit - 500)}${emoji}`], 300)}`);
+    assert.equal(carried[1], carried[1]!.toWellFormed());
+    assert.equal(mergeUserMessages(carried, [`${"x".repeat(limit - 500)}${emoji}`]).length, 2, "a cut inside an emoji doesn't duplicate the message");
+  }
 });
 
 test("carried user messages don't take room from the recent context", () => {

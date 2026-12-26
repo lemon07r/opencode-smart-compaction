@@ -11,7 +11,7 @@ It started as a port of the Smart Compaction extension in [shariq-pi-extensions]
 - **State comes from the source.** File lists come from the session's tool calls, and dirty files and the uncommitted diff come from git, not from the model's memory.
 - **No duplicate work after compaction.** Running background shells and subagents are listed, so the next turn waits for them instead of starting a second dev server or relaunching a subagent.
 - **Reuses the prompt cache.** When the session's cache is still warm, the checkpoint is written from the live conversation itself, with full tool output, and most of the input is billed at the cache-read rate. In a live test with Claude Sonnet 5.5, a checkpoint read 21,224 of its 22,718 input tokens (93%) from the cache.
-- **Bounded growth.** Recent turns kept beside the checkpoint are capped at about 40,000 tokens per request, so a long autonomous run doesn't leave a huge verbatim tail in every later request.
+- **Bounded growth.** Recent turns kept beside the checkpoint are capped at about 20,000 tokens per request, so a long autonomous run doesn't leave a huge verbatim tail in every later request.
 - **Earlier compaction.** An optional threshold compacts at 95% of the window or 600,000 tokens, whichever comes first.
 
 ## Compared with OpenCode's compaction
@@ -25,7 +25,7 @@ It started as a port of the Smart Compaction extension in [shariq-pi-extensions]
 | Shells and subagents | Not included | Running ones listed, so they aren't duplicated or polled |
 | Prompt cache | Reused (whole conversation) | Reused when warm; otherwise a bounded transcript |
 | On failure | One retry, then the compaction fails | Retries with other model settings, then falls back to OpenCode's compaction |
-| Recent turns after compaction | `compaction.keep.tokens`, which can grow after long runs | Capped at about 40,000 tokens per request |
+| Recent turns after compaction | `compaction.keep.tokens`, which can grow after long runs | Capped at about 20,000 tokens per request |
 
 ## What a checkpoint contains
 
@@ -40,10 +40,10 @@ The model writes six sections:
 
 The plugin then appends what the model doesn't write:
 
-- **Your own messages**, word for word and oldest first, so standing instructions survive any number of compactions. They are limited to about 6,000 tokens: long pastes are shortened first, then the oldest messages after the first one are left out.
+- **Your own messages**, word for word and oldest first, so standing instructions survive any number of compactions. They are limited to about 6,000 tokens. Everything stays whole while it fits; after that the longest messages lose their middle first, only as much as needed, and then the oldest messages after the first one are left out.
 - **Retained identifiers** the summary dropped, under `### Retained Identifiers`.
 - **Files** the session read or changed, accumulated across compactions.
-- **Git state:** dirty files and lockfile/generated-asset changes (each capped at 60, with omission counts) and a bounded diff of uncommitted work. Untracked symlinks are never followed; a diff that is too large or unavailable is noted without losing the file inventory. A clean worktree adds nothing. When the session's own directory isn't a repository, the one it worked in most recently is used; up to two more with uncommitted files are listed by absolute path.
+- **Git state:** dirty files and lockfile/generated-asset changes (each capped at 60, with omission counts) and a bounded diff of uncommitted work. Untracked symlinks are never followed; a diff that is too large or unavailable is noted without losing the file inventory. A clean worktree adds nothing. When the session's own directory isn't a repository, the one with uncommitted changes that it worked in most recently is used, or the most recent one when all are clean, found from the files it changed and the `cd` and `git -C` in its commands; up to two more with uncommitted files are listed by absolute path.
 - **Running background shells**, and **background subagents** that haven't reported back, with a note not to poll, relaunch, or duplicate them.
 
 If the model copies one of the appended state blocks into its own text, the copy is removed, so each block appears once and is always exact.

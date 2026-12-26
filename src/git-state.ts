@@ -231,7 +231,7 @@ export async function getGitEngineeringState(cwd?: string, signal?: AbortSignal)
 }
 
 /** Work directories looked up beside the session's own, and how many extra repositories are listed. */
-const MAX_WORK_DIRS = 12;
+const MAX_WORK_DIRS = 24;
 const MAX_OTHER_REPOSITORIES = 2;
 
 /**
@@ -246,11 +246,17 @@ export async function getSessionGitState(sessionDir: string, workDirs: readonly 
     ),
   );
   const own = await getGitEngineeringState(sessionDir);
+  // A session can look into several clean repositories after the one it changed, so check them all for changes first.
+  const candidates = await Promise.all(
+    [...new Set(roots)].filter((root) => root && root !== own.rootDir).map(async (root) => ({
+      root,
+      changed: await runGit(root, ["status", "--porcelain", "--untracked-files=normal"]).then((status) => status.trim() !== "", () => false),
+    })),
+  );
   const others = await Promise.all(
-    [...new Set(roots)]
-      .filter((root) => root && root !== own.rootDir)
+    [...candidates.filter(({ changed }) => changed), ...candidates.filter(({ changed }) => !changed)]
       .slice(0, MAX_OTHER_REPOSITORIES + 1)
-      .map((root) => getGitEngineeringState(root)),
+      .map(({ root }) => getGitEngineeringState(root)),
   );
   const dirty = others.filter((state) => state.available && state.files.length > 0);
   const main = own.available ? own : (dirty[0] ?? others.find((state) => state.available));

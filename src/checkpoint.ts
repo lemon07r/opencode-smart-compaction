@@ -117,16 +117,18 @@ export interface CheckpointState {
   rootDir?: string;
   /** The formatted block of the user's own messages. */
   userMessages?: string;
+  /** User texts without injected reports, whose identifiers the summary must keep; every user-role text by default. */
+  userTexts?: readonly string[];
 }
 
 export function buildCheckpoint(
   facts: Omit<SessionFacts, "workDirs" | "recentUserTexts">,
   git: GitEngineeringState,
-  { backgroundProcesses = [], runningSubagents = [], subagentsVerified = true, recentCoverage, cachedRecentCoverage, rootDir, userMessages = "" }: CheckpointState = {},
+  { backgroundProcesses = [], runningSubagents = [], subagentsVerified = true, recentCoverage, cachedRecentCoverage, rootDir, userMessages = "", userTexts = facts.userTexts }: CheckpointState = {},
 ): Checkpoint {
   const previousSummary = facts.previousSummary ? semanticSummary(facts.previousSummary) : undefined;
   const longPrevious = Boolean(previousSummary && previousSummary.length > LONG_PREVIOUS_SUMMARY_CHARS);
-  const protectedFacts = extractProtectedFacts(facts.userTexts, previousSummary);
+  const protectedFacts = extractProtectedFacts(userTexts, previousSummary);
 
   const sections = [
     SMART_COMPACTION_SYSTEM_PROMPT,
