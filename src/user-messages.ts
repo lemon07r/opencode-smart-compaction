@@ -5,16 +5,21 @@
  */
 
 import { appendedBlock, unescapeXml } from "./session.ts";
+import type { ContextMessage } from "./subagents.ts";
 
 export const DEFAULT_MAX_USER_MESSAGE_TOKENS = 6_000;
 const CHARS_PER_TOKEN = 4;
 export const USER_MESSAGES_TAG = "user-messages";
 export const USER_MESSAGES_NOTE =
-  "The user's own messages so far, oldest first; long ones may be shortened. Standing instructions and preferences in them still apply unless a later message changed them. This list is not a new request: work asked for here may already be done, and the summary above says where it stands.";
+  "The user's own messages so far, oldest first; long ones may be shortened. Standing instructions and preferences in them still apply unless a later message changed them. This list is not a new request: work asked for here may already be done, and the summary above says where it stands. A message starting with [Asked: ...] is the user's answer to that question from the agent.";
 const OMITTED = "\n[... part of this message omitted ...]\n";
 const OLDER_OMITTED = "[Some older messages are omitted here; the summary above covers them.]";
 // The longest messages shrink first, and none goes below this before older messages are dropped.
 const MIN_MESSAGE_CHARS = 500;
+const MAX_QUESTION_CHARS = 360;
+// How many of the newest answers keep their question when the block is over its budget.
+const NEWEST_WITH_QUESTION = 6;
+const QUESTION = /^\[Asked: [^\n]*\]\n/;
 const MESSAGE = /<message>\n([\s\S]*?)\n<\/message>/g;
 
 /** Plugin option `maxUserMessageTokens`: the budget for carried user messages in tokens, or 0 to not carry them. */
@@ -37,6 +42,36 @@ function shorten(text: string, limit: number): string {
   const start = head.slice(0, room - tailChars).replace(/[\ud800-\udbff]$/, "");
   const end = tail.slice(tail.length - tailChars).replace(/^[\udc00-\udfff]/, "");
   return `${start}${OMITTED}${end}`;
+}
+
+/** An answer without the question it belongs to. */
+export const withoutQuestion = (text: string) => text.replace(QUESTION, "");
+
+/** The end of a question on one line: the background comes first and what is asked comes last. */
+function questionLine(text: string): string {
+  const line = text.replace(/\s+/g, " ").trim();
+  if (line.length <= MAX_QUESTION_CHARS) return line;
+  return `... ${line.slice(-MAX_QUESTION_CHARS).replace(/^[\udc00-\udfff]/, "").replace(/^\S*\s/, "")}`;
+}
+
+/** What the user said in the stored messages: typed messages, and answers to the agent's questions, which are stored as tool results. */
+export function typedMessages(context: readonly ContextMessage[]): string[] {
+  return context.flatMap((message) => {
+    if (message.type === "user") return [message.text];
+    if (message.type !== "assistant") return [];
+    return message.content.flatMap((part) => {
+      if (part.type !== "tool" || part.name !== "question" || part.state.status !== "completed") return [];
+      const answers = part.state.metadata?.answers;
+      const questions = (part.state.input as { questions?: unknown } | undefined)?.questions;
+      if (!Array.isArray(answers) || !Array.isArray(questions)) return [];
+      return answers.flatMap((answer, index) => {
+        const text = Array.isArray(answer) ? answer.filter((value) => typeof value === "string").join(", ").trim() : "";
+        const question = (questions[index] as { question?: unknown } | undefined)?.question;
+        if (!text) return [];
+        return [typeof question === "string" ? `[Asked: ${questionLine(question)}]\n${text}` : text];
+      });
+    });
+  });
 }
 
 /** Whether two texts are the same message, one of them possibly shortened. */
@@ -75,13 +110,16 @@ export function mergeUserMessages(...lists: ReadonlyArray<readonly string[]>): s
 }
 
 /** The appended block, within `maxTokens`, or an empty string without messages. */
-export function formatUserMessages(messages: readonly string[], maxTokens: number): string {
-  if (messages.length === 0 || maxTokens <= 0) return "";
+export function formatUserMessages(all: readonly string[], maxTokens: number): string {
+  if (all.length === 0 || maxTokens <= 0) return "";
   const render = (texts: readonly string[], omitted: boolean) =>
     `\n\n<${USER_MESSAGES_TAG}>\n${USER_MESSAGES_NOTE}\n${texts
       .flatMap((text, index) => [...(omitted && index === 1 ? [OLDER_OMITTED] : []), `<message>\n${escapeTags(text)}\n</message>`])
       .join("\n")}\n</${USER_MESSAGES_TAG}>`;
   const maxChars = maxTokens * CHARS_PER_TOKEN;
+  const quoted = render(all, false);
+  if (quoted.length <= maxChars) return quoted;
+  const messages = all.map((text, index) => (index < all.length - NEWEST_WITH_QUESTION ? withoutQuestion(text) : text));
   const whole = render(messages, false);
   if (whole.length <= maxChars) return whole;
   // The largest limit per message that fits, so short messages stay whole and only the longest are cut.

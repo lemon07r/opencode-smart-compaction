@@ -14,7 +14,7 @@ import { createPrefixStore } from "../src/prefix.ts";
 import { adaptKeptMessages, boundRecent, coveredRecent, DEFAULT_MAX_RECENT_TOKENS, keptMessages, RECENT_OMITTED_NOTE, shortenToolSections, trimRecentContext } from "../src/recent.ts";
 import { carriedSubagents, carriedSubagentsVerified, extractCompletedSubagentIDs, formatSubagent, isSessionFinished, runningSubagents } from "../src/subagents.ts";
 import plugin, { isFatalGenerationError } from "../src/index.ts";
-import { carriedUserMessages, formatUserMessages, mergeUserMessages } from "../src/user-messages.ts";
+import { carriedUserMessages, formatUserMessages, mergeUserMessages, typedMessages, withoutQuestion } from "../src/user-messages.ts";
 import { createThresholdWatcher } from "../src/threshold.ts";
 
 const SHA = "1234567890abcdef1234567890abcdef12345678";
@@ -1876,4 +1876,36 @@ test("carried user messages don't take room from the recent context", () => {
     return parseCheckpoint(messages[0]!.content[0]!.text)!.recent!.length;
   };
   assert.equal(kept(formatUserMessages(Array.from({ length: 300 }, (_, i) => `${i} ${"z".repeat(60)}`), 6_000)), kept(""));
+});
+
+test("answers to the agent's questions are carried with their question", () => {
+  const question = (status: string, answers: unknown) => ({
+    type: "assistant",
+    content: [{ type: "tool", name: "question", state: { status, input: { questions: [{ question: "Delete the old table?" }, { question: `${"Background. ".repeat(60)}Which region?` }] }, metadata: { answers } } }],
+  });
+  const context = [
+    { type: "user", text: "Set up the importer" },
+    question("completed", [["No"], ["eu-west", "eu-north"]]),
+    question("error", [["ignored"]]),
+    question("completed", undefined),
+    { type: "user", text: "yes" },
+  ] as never;
+  const typed = typedMessages(context);
+  assert.equal(typed.length, 4);
+  assert.equal(typed[1], "[Asked: Delete the old table?]\nNo");
+  assert.match(typed[2]!, /^\[Asked: \.\.\. Background\.[^\n]* Which region\?\]\neu-west, eu-north$/);
+  assert.ok(typed[2]!.length < 420, "a long question keeps its end");
+  // The next compaction reads the block back.
+  const carried = carriedUserMessages(`summary${formatUserMessages(typed, 6_000)}`);
+  assert.deepEqual(carried, typed);
+  assert.deepEqual(mergeUserMessages(carried, ["yes"], []), typed);
+  const again = "[Asked: Delete the old backups?]\nNo";
+  assert.deepEqual(mergeUserMessages(carried, [], [again]), [...typed, again], "the same answer can belong to another question");
+});
+
+test("over budget, older answers lose their question before any answer is dropped", () => {
+  const answers = Array.from({ length: 30 }, (_, index) => `[Asked: ${"question ".repeat(30)}]\nanswer ${index}`);
+  const kept = carriedUserMessages(`summary${formatUserMessages(["goal", ...answers], 1_200)}`);
+  assert.deepEqual(kept.map(withoutQuestion), ["goal", ...answers.map(withoutQuestion)]);
+  assert.equal(kept.filter((message) => message.startsWith("[Asked:")).length, 6, "the newest answers keep theirs");
 });
