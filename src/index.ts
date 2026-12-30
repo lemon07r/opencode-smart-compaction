@@ -8,7 +8,7 @@ import { createPrefixStore } from "./prefix.ts";
 import { adaptKeptMessages, coveredRecent, keptMessages, readMaxRecentTokens, trimRecentContext } from "./recent.ts";
 import { parseCheckpoint, readSessionFacts } from "./session.ts";
 import { createShellTracker } from "./shells.ts";
-import { carriedUserMessages, formatUserMessages, mergeUserMessages, readMaxUserMessageTokens, typedMessages, withoutQuestion } from "./user-messages.ts";
+import { addKeptMessages, carriedUserMessages, formatUserMessages, mergeUserMessages, readMaxUserMessageTokens, typedMessages, withoutQuestion } from "./user-messages.ts";
 import {
   carriedSubagents,
   carriedSubagentsVerified,
@@ -153,7 +153,7 @@ export default {
         // Stored messages tell the user's own words from injected ones, which share the user role in the request.
         const uninjected = facts.userTexts.filter((text) => !text.startsWith("<"));
         const typed = context ? typedMessages(context) : uninjected;
-        const userMessages = mergeUserMessages(carriedUserMessages(facts.previousSummary), facts.recentUserTexts, typed);
+        const userMessages = mergeUserMessages(addKeptMessages(carriedUserMessages(facts.previousSummary), facts.recentUserTexts), typed);
         const stateArgs = {
           userMessages: formatUserMessages(userMessages, maxUserMessageTokens),
           userTexts: [...userMessages.map(withoutQuestion), ...uninjected],

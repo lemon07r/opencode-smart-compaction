@@ -17,9 +17,12 @@ const OLDER_OMITTED = "[Some older messages are omitted here; the summary above 
 // The longest messages shrink first, and none goes below this before older messages are dropped.
 const MIN_MESSAGE_CHARS = 500;
 const MAX_QUESTION_CHARS = 360;
-// How many of the newest answers keep their question when the block is over its budget.
-const NEWEST_WITH_QUESTION = 6;
-const QUESTION = /^\[Asked: [^\n]*\]\n/;
+// Over budget, questions are cut to their end in steps before any message is. The newest ones are cut last.
+const SHORT_QUESTION_CHARS = 120;
+const SHORTEST_QUESTION_CHARS = 50;
+const NEWEST_QUESTIONS = 6;
+const CUT = "... ";
+const QUESTION = /^\[Asked: ([^\n]*)\]\n/;
 const MESSAGE = /<message>\n([\s\S]*?)\n<\/message>/g;
 
 /** Plugin option `maxUserMessageTokens`: the budget for carried user messages in tokens, or 0 to not carry them. */
@@ -48,10 +51,21 @@ function shorten(text: string, limit: number): string {
 export const withoutQuestion = (text: string) => text.replace(QUESTION, "");
 
 /** The end of a question on one line: the background comes first and what is asked comes last. */
-function questionLine(text: string): string {
+function questionLine(text: string, limit = MAX_QUESTION_CHARS): string {
   const line = text.replace(/\s+/g, " ").trim();
-  if (line.length <= MAX_QUESTION_CHARS) return line;
-  return `... ${line.slice(-MAX_QUESTION_CHARS).replace(/^[\udc00-\udfff]/, "").replace(/^\S*\s/, "")}`;
+  if (line.length <= limit) return line;
+  return `${CUT}${line.slice(-limit).replace(/^[\udc00-\udfff]/, "").replace(/^\S*\s/, "")}`;
+}
+
+const shortenQuestion = (text: string, limit: number) =>
+  text.replace(QUESTION, (_, question: string) => `[Asked: ${questionLine(question, limit)}]\n`);
+
+/** Whether two answers belong to the same question, one of them possibly with its question cut. */
+function sameAnswer(a: string, b: string): boolean {
+  const [first, second] = [QUESTION.exec(a)?.[1], QUESTION.exec(b)?.[1]];
+  if (first === undefined || second === undefined || withoutQuestion(a) !== withoutQuestion(b)) return false;
+  const [short, long] = first.length < second.length ? [first, second] : [second, first];
+  return short.startsWith(CUT) && long.endsWith(short.slice(CUT.length));
 }
 
 /** What the user said in the stored messages: typed messages, and answers to the agent's questions, which are stored as tool results. */
@@ -76,7 +90,7 @@ export function typedMessages(context: readonly ContextMessage[]): string[] {
 
 /** Whether two texts are the same message, one of them possibly shortened. */
 function sameMessage(a: string, b: string): boolean {
-  if (a === b) return true;
+  if (a === b || sameAnswer(a, b)) return true;
   const [short, long] = a.length < b.length ? [a, b] : [b, a];
   const gap = short.indexOf(OMITTED);
   if (gap === -1) return false;
@@ -91,6 +105,28 @@ export function carriedUserMessages(summary: string | undefined): string[] {
   return block ? [...block.matchAll(MESSAGE)].map((match) => unescapeXml(match[1]!)) : [];
 }
 
+/** Of two versions of a message, the one that was cut less. */
+function wholeText(a: string, b: string): string {
+  if (a.includes(OMITTED) !== b.includes(OMITTED)) return a.includes(OMITTED) ? b : a;
+  return b.length > a.length ? b : a;
+}
+
+/**
+ * Carried messages plus those in the turns the last compaction kept verbatim. The carried block was written with those
+ * turns in view, so a message in both stays where it is: moving it would put it after an answer that came later.
+ */
+export function addKeptMessages(carried: readonly string[], kept: readonly string[]): string[] {
+  const messages = [...carried];
+  for (const raw of kept) {
+    const text = raw.trim();
+    if (!text) continue;
+    const seen = messages.findIndex((other) => sameMessage(other, text));
+    if (seen === -1) messages.push(text);
+    else messages[seen] = wholeText(messages[seen]!, text);
+  }
+  return messages;
+}
+
 /** All messages once each, in order; a repeated message keeps its newest place, because that is when it was said last. */
 export function mergeUserMessages(...lists: ReadonlyArray<readonly string[]>): string[] {
   const merged: string[] = [];
@@ -98,7 +134,7 @@ export function mergeUserMessages(...lists: ReadonlyArray<readonly string[]>): s
     const text = raw.trim();
     if (!text) continue;
     const seen = merged.findIndex((other) => sameMessage(other, text));
-    const whole = seen === -1 ? text : [merged[seen]!, text].sort((a, b) => Number(a.includes(OMITTED)) - Number(b.includes(OMITTED)))[0]!;
+    const whole = seen === -1 ? text : wholeText(merged[seen]!, text);
     // The first message states the goal and is never dropped, so it stays first.
     if (seen === 0) merged[0] = whole;
     else {
@@ -117,11 +153,13 @@ export function formatUserMessages(all: readonly string[], maxTokens: number): s
       .flatMap((text, index) => [...(omitted && index === 1 ? [OLDER_OMITTED] : []), `<message>\n${escapeTags(text)}\n</message>`])
       .join("\n")}\n</${USER_MESSAGES_TAG}>`;
   const maxChars = maxTokens * CHARS_PER_TOKEN;
-  const quoted = render(all, false);
-  if (quoted.length <= maxChars) return quoted;
-  const messages = all.map((text, index) => (index < all.length - NEWEST_WITH_QUESTION ? withoutQuestion(text) : text));
-  const whole = render(messages, false);
-  if (whole.length <= maxChars) return whole;
+  const older = all.length - NEWEST_QUESTIONS;
+  const messages = all.map((text) => shortenQuestion(text, SHORT_QUESTION_CHARS));
+  const tightest = all.map((text) => shortenQuestion(text, SHORTEST_QUESTION_CHARS));
+  for (const texts of [all, all.map((text, index) => (index < older ? messages[index]! : text)), messages, tightest]) {
+    const block = render(texts, false);
+    if (block.length <= maxChars) return block;
+  }
   // The largest limit per message that fits, so short messages stay whole and only the longest are cut.
   let best = "";
   let low = MIN_MESSAGE_CHARS;
@@ -135,7 +173,9 @@ export function formatUserMessages(all: readonly string[], maxTokens: number): s
     } else high = limit - 1;
   }
   if (best) return best;
-  const shortest = messages.map((text) => shorten(text, MIN_MESSAGE_CHARS));
+  const shortest = tightest.map((text) => shorten(text, MIN_MESSAGE_CHARS));
+  const everything = render(shortest, false);
+  if (everything.length <= maxChars) return everything;
   for (let dropped = 1; dropped < shortest.length; dropped++) {
     const block = render([shortest[0]!, ...shortest.slice(dropped + 1)], true);
     if (block.length <= maxChars) return block;

@@ -14,7 +14,7 @@ import { createPrefixStore } from "../src/prefix.ts";
 import { adaptKeptMessages, boundRecent, coveredRecent, DEFAULT_MAX_RECENT_TOKENS, keptMessages, RECENT_OMITTED_NOTE, shortenToolSections, trimRecentContext } from "../src/recent.ts";
 import { carriedSubagents, carriedSubagentsVerified, extractCompletedSubagentIDs, formatSubagent, isSessionFinished, runningSubagents } from "../src/subagents.ts";
 import plugin, { isFatalGenerationError } from "../src/index.ts";
-import { carriedUserMessages, formatUserMessages, mergeUserMessages, typedMessages, withoutQuestion } from "../src/user-messages.ts";
+import { addKeptMessages, carriedUserMessages, formatUserMessages, mergeUserMessages, typedMessages, withoutQuestion } from "../src/user-messages.ts";
 import { createThresholdWatcher } from "../src/threshold.ts";
 
 const SHA = "1234567890abcdef1234567890abcdef12345678";
@@ -1903,9 +1903,24 @@ test("answers to the agent's questions are carried with their question", () => {
   assert.deepEqual(mergeUserMessages(carried, [], [again]), [...typed, again], "the same answer can belong to another question");
 });
 
-test("over budget, older answers lose their question before any answer is dropped", () => {
-  const answers = Array.from({ length: 30 }, (_, index) => `[Asked: ${"question ".repeat(30)}]\nanswer ${index}`);
-  const kept = carriedUserMessages(`summary${formatUserMessages(["goal", ...answers], 1_200)}`);
-  assert.deepEqual(kept.map(withoutQuestion), ["goal", ...answers.map(withoutQuestion)]);
-  assert.equal(kept.filter((message) => message.startsWith("[Asked:")).length, 6, "the newest answers keep theirs");
+test("over budget, questions are cut before any answer is dropped, and equal answers stay apart", () => {
+  const ask = (index: number, answer: string) => `[Asked: ${"background ".repeat(26)}delete table number ${index}?]\n${answer}`;
+  const answers = Array.from({ length: 24 }, (_, index) => ask(index, "No"));
+  let carried = ["goal", ...answers];
+  for (let round = 0; round < 3; round++) {
+    carried = mergeUserMessages(carriedUserMessages(`summary${formatUserMessages(carried, 1_200)}`), []);
+    assert.equal(carried.length, 25, `round ${round}`);
+    carried.slice(1).forEach((text, index) => assert.match(text, new RegExp(`delete table number ${index}\\?\\]\\nNo$`)));
+  }
+  assert.deepEqual(mergeUserMessages(carried, [answers[3]!]).filter((text) => text.includes("number 3?")), [answers[3]], "the full version replaces the cut one");
+  const few = carriedUserMessages(`summary${formatUserMessages(["goal", ...answers.slice(0, 6)], 500)}`);
+  assert.equal(few.length, 7, "the newest questions are cut too before an answer goes");
+  const typed = "[Asked: Keep backups]\nNever delete them";
+  assert.ok(carriedUserMessages(`summary${formatUserMessages(["goal", typed, ...answers], 1_200)}`).includes(typed), "a typed message that looks like an answer stays whole");
+});
+
+test("messages in the kept turns don't move behind later answers", () => {
+  const carried = ["goal", "deploy it", "[Asked: Deploy now?]\nNo"];
+  assert.deepEqual(addKeptMessages(carried, ["deploy it"]), carried);
+  assert.deepEqual(mergeUserMessages(addKeptMessages(carried, ["deploy it", "also fix the docs"]), ["deploy it"]), ["goal", carried[2], "also fix the docs", "deploy it"], "said again later, it moves");
 });
