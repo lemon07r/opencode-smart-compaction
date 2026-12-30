@@ -1919,6 +1919,14 @@ test("over budget, questions are cut before any answer is dropped, and equal ans
   assert.ok(carriedUserMessages(`summary${formatUserMessages(["goal", typed, ...answers], 1_200)}`).includes(typed), "a typed message that looks like an answer stays whole");
 });
 
+test("answers don't push typed messages out of the budget", () => {
+  const typed = Array.from({ length: 40 }, (_, index) => `${index} ${"typed ".repeat(80)}`.trim());
+  const answers = Array.from({ length: 8 }, (_, index) => `[Asked: which option for part ${index}?]\nthe second`);
+  const kept = (messages: string[]) => carriedUserMessages(`summary${formatUserMessages(messages, 2_000)}`).filter((text) => !text.startsWith("[Asked:"));
+  assert.ok(kept(typed).length < typed.length, "the typed messages alone are over budget");
+  assert.deepEqual(kept(typed.flatMap((text, index) => (index >= 30 && index < 38 ? [text, answers[index - 30]!] : [text]))), kept(typed));
+});
+
 test("messages in the kept turns don't move behind later answers", () => {
   const carried = ["goal", "deploy it", "[Asked: Deploy now?]\nNo"];
   assert.deepEqual(addKeptMessages(carried, ["deploy it"]), carried);

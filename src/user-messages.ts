@@ -21,6 +21,8 @@ const MAX_QUESTION_CHARS = 360;
 const SHORT_QUESTION_CHARS = 120;
 const SHORTEST_QUESTION_CHARS = 50;
 const NEWEST_QUESTIONS = 6;
+// Answers get room of their own on top of the budget, up to this share of it, so they don't push typed messages out.
+const ANSWERS_SHARE = 0.25;
 const CUT = "... ";
 const QUESTION = /^\[Asked: ([^\n]*)\]\n/;
 const MESSAGE = /<message>\n([\s\S]*?)\n<\/message>/g;
@@ -152,7 +154,10 @@ export function formatUserMessages(all: readonly string[], maxTokens: number): s
     `\n\n<${USER_MESSAGES_TAG}>\n${USER_MESSAGES_NOTE}\n${texts
       .flatMap((text, index) => [...(omitted && index === 1 ? [OLDER_OMITTED] : []), `<message>\n${escapeTags(text)}\n</message>`])
       .join("\n")}\n</${USER_MESSAGES_TAG}>`;
-  const maxChars = maxTokens * CHARS_PER_TOKEN;
+  const budget = maxTokens * CHARS_PER_TOKEN;
+  const answers = all.filter((text) => QUESTION.test(text));
+  const answerChars = answers.length === 0 ? 0 : render(answers, false).length - render([], false).length;
+  const maxChars = budget + Math.min(answerChars, Math.floor(budget * ANSWERS_SHARE));
   const older = all.length - NEWEST_QUESTIONS;
   const messages = all.map((text) => shortenQuestion(text, SHORT_QUESTION_CHARS));
   const tightest = all.map((text) => shortenQuestion(text, SHORTEST_QUESTION_CHARS));
