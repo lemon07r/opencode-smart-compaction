@@ -40,8 +40,10 @@ export function createPrefixStore() {
   return {
     /** Remembers the prefix of an agent request, given its JSON body or WebSocket frame. */
     remember(sessionID: string, model: string, text: string): void {
-      prefixes.delete(sessionID);
       const body = parseBody(text);
+      // A continued response sends only the new items, so the prefix is the one already remembered.
+      if (body?.previous_response_id && prefixes.get(sessionID)?.model === model) return;
+      prefixes.delete(sessionID);
       if (!body) return;
       const prefix: Prefix = { model, fields: {}, leading: {} };
       for (const key of PREFIX_FIELDS) if (key in body) prefix.fields[key] = body[key];

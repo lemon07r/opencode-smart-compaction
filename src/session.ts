@@ -185,7 +185,7 @@ export function truncateHeadAndTail(text: string, headChars: number, tailChars: 
   const head = lineSafeHead(text, headChars);
   const tail = lineSafeTail(text, tailChars);
   const omitted = text.length - head.length - tail.length;
-  return `${head}\n\n[... ${omitted} characters omitted; showing beginning and end of output ...]\n\n${tail}`;
+  return `${head}\n\n[... ${omitted} characters omitted; showing beginning and end of output ...]\n\n${tail}`.toWellFormed();
 }
 
 /** Strips terminal escape sequences and carriage-return redraws, and collapses repeated lines. */

@@ -246,7 +246,7 @@ export function boundRecent(recent: string, maxChars: number): string | undefine
     const lineBreak = recent.indexOf("\n", earliest);
     cut = lineBreak === -1 ? earliest : lineBreak + 1;
   }
-  return `${RECENT_OMITTED_NOTE}\n${recent.slice(cut)}`;
+  return `${RECENT_OMITTED_NOTE}\n${recent.slice(cut)}`.toWellFormed();
 }
 
 /** A copy of a message or part with some fields replaced, keeping its prototype. */

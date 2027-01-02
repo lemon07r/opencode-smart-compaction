@@ -180,45 +180,40 @@ const MAX_PROTECTED_FACTS = 25;
 const MAX_PROTECTED_FACT_CHARS = 2_000;
 const RETAINED_SECTION = /(?:^|\n)#{2,4}[ \t]+Retained Identifiers\b[\s\S]*?(?=\n#{1,4}[ \t]+|\s*$)/gi;
 
+const IDENTIFIER_PATTERNS = [
+  /\b[0-9a-f]{40}\b/gi,
+  /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi,
+  /\b(?:\d{1,3}\.){3}\d{1,3}\b/g,
+  /https?:\/\/[^\s<>"'\]]+/gi,
+];
+
+/** Every whole commit hash, UUID, IP address, and URL in a text. */
+export function findIdentifiers(text: string): string[] {
+  return IDENTIFIER_PATTERNS.flatMap((pattern) =>
+    Array.from(text.matchAll(pattern), ([value]) => (value.startsWith("http") ? cleanExtractedUrl(value) : value)));
+}
+
 /** Identifiers from user text (all types) and stripped previous summary (non-URL opaque IDs), capped. */
 export function extractProtectedFacts(userTexts: readonly string[], previousSummary?: string): string[] {
   const facts = new Set<string>();
   let totalChars = 0;
   const addFact = (val: string) => {
-    if (!val || facts.has(val)) return true;
+    if (!val || facts.has(val) || val.length > MAX_PROTECTED_FACT_CHARS) return true;
     if (facts.size >= MAX_PROTECTED_FACTS || totalChars + val.length > MAX_PROTECTED_FACT_CHARS) return false;
     facts.add(val);
     totalChars += val.length;
     return true;
   };
 
-  const nonUrlPatterns = [
-    /\b[0-9a-f]{40}\b/gi,
-    /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi,
-    /\b(?:\d{1,3}\.){3}\d{1,3}\b/g,
-  ];
-  const urlPattern = /https?:\/\/[^\s<>"'\]]+/gi;
-
   // Scan current-epoch user messages newest-first so recent identifiers survive caps.
   for (let i = userTexts.length - 1; i >= 0; i--) {
-    const source = userTexts[i]!;
-    for (const pattern of [...nonUrlPatterns, urlPattern]) {
-      for (const match of source.matchAll(pattern)) {
-        const val = match[0].startsWith("http") ? cleanExtractedUrl(match[0]) : match[0];
-        if (!addFact(val)) return [...facts];
-      }
-    }
+    for (const val of findIdentifiers(userTexts[i]!)) if (!addFact(val)) return [...facts];
   }
 
   // Carry over opaque identifiers from previousSummary (excluding Retained Identifiers), capped.
   if (previousSummary) {
     const stripped = previousSummary.replace(RETAINED_SECTION, "");
-    for (const pattern of [...nonUrlPatterns, urlPattern]) {
-      for (const match of stripped.matchAll(pattern)) {
-        const val = match[0].startsWith("http") ? cleanExtractedUrl(match[0]) : match[0];
-        if (!addFact(val)) return [...facts];
-      }
-    }
+    for (const val of findIdentifiers(stripped)) if (!addFact(val)) return [...facts];
   }
   return [...facts];
 }

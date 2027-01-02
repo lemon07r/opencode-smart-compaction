@@ -10,6 +10,7 @@
 import {
   cachedCompactionPrompt,
   extractProtectedFacts,
+  findIdentifiers,
   formatFileOperationsXml,
   LONG_SUMMARY_NUDGE,
   type RecentCoverage,
@@ -167,7 +168,8 @@ export function buildCheckpoint(
 /** Restore dropped protected identifiers verbatim, then append the file and worktree state. */
 export function completeSummary(text: string, checkpoint: Pick<Checkpoint, "protectedFacts" | "appendix">): string {
   let summary = stripAppendedState(text);
-  const dropped = checkpoint.protectedFacts.filter((fact) => fact && !summary.includes(fact));
+  const present = new Set(findIdentifiers(summary));
+  const dropped = checkpoint.protectedFacts.filter((fact) => fact && !present.has(fact));
   if (dropped.length > 0) {
     summary = [summary, "", RETAINED_IDENTIFIERS_HEADING, ...dropped.map((fact) => `- ${fact}`)].join("\n");
   }

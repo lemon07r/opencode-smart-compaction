@@ -8,7 +8,7 @@ import { buildCheckpoint, completeSummary, isCompleteSummary, RETAINED_IDENTIFIE
 import { cacheReusePlan, createCacheTracker } from "../src/cache.ts";
 import { createModelLimits } from "../src/model-limits.ts";
 import { getGitEngineeringState, getSessionGitState } from "../src/git-state.ts";
-import { commandDirectories, coveredChars, markedCoverage, parseCheckpoint, readSessionFacts, recentDigest } from "../src/session.ts";
+import { commandDirectories, coveredChars, markedCoverage, parseCheckpoint, readSessionFacts, recentDigest, truncateHeadAndTail } from "../src/session.ts";
 import { extractProtectedFacts, formatFileOperationsXml, LONG_SUMMARY_NUDGE, RECENT_SUMMARIZED_NOTE } from "../src/prompt.ts";
 import { createPrefixStore } from "../src/prefix.ts";
 import { adaptKeptMessages, boundRecent, coveredRecent, DEFAULT_MAX_RECENT_TOKENS, keptMessages, RECENT_OMITTED_NOTE, shortenToolSections, trimRecentContext } from "../src/recent.ts";
@@ -157,9 +157,9 @@ test("the prompt carries the conversation, previous checkpoint, and protected fa
 
 test("a finished summary gets dropped identifiers back verbatim and the exact file state", () => {
   const appendix = `\n\n${open(TOUCHED)}\na.ts\n${close(TOUCHED)}`;
-  const done = completeSummary("## 1. Primary Goal\nwork on kept\n", { protectedFacts: [SHA, "kept"], appendix });
+  const done = completeSummary("## 1. Primary Goal\nwork on 10.0.0.5\n", { protectedFacts: [SHA, "10.0.0.5"], appendix });
   assert.ok(done.includes(`${RETAINED_IDENTIFIERS_HEADING}\n- ${SHA}\n\n${open(TOUCHED)}`));
-  assert.ok(!done.includes("- kept"), "facts already present are not repeated");
+  assert.ok(!done.includes("- 10.0.0.5"), "facts already present are not repeated");
   assert.equal(semanticSummary(done).includes(open(TOUCHED)), false);
   assert.equal(completeSummary(`has ${SHA}`, { protectedFacts: [SHA], appendix: "" }), `has ${SHA}`);
 });
@@ -1731,6 +1731,32 @@ test("the summary request gets the tools and system text of the last agent reque
   );
   store.remember("r", "p/m#", "not json");
   assert.equal(store.restore("r", "p/m#", '{"input":["up"]}', "up"), undefined);
+});
+
+test("a continued WebSocket response keeps the remembered system messages", () => {
+  const store = createPrefixStore();
+  const system = { role: "system", content: "rules" };
+  store.remember("s", "p/m#", JSON.stringify({ tools: [1], input: [system, { role: "user", content: "x" }] }));
+  store.remember("s", "p/m#", JSON.stringify({ tools: [1], previous_response_id: "r1", input: [{ type: "function_call_output" }] }));
+  const own = { tools: [1, 2], input: [system, { role: "user", content: "up" }] };
+  assert.deepEqual(JSON.parse(store.restore("s", "p/m#", JSON.stringify(own), "up")!), { ...own, tools: [1] });
+});
+
+test("an identifier too long to keep doesn't drop the others, and one inside a longer one doesn't count as kept", () => {
+  assert.deepEqual(extractProtectedFacts(["Host 10.0.0.1", `See https://example.com/${"q".repeat(2_500)}`]), ["10.0.0.1"]);
+  const summary = completeSummary("Uses 10.0.0.12 and https://example.com/api, commit kept at 10.0.0.3:80.", {
+    protectedFacts: ["10.0.0.1", "https://example.com", "https://example.com/api", "10.0.0.3"],
+    appendix: "",
+  });
+  assert.deepEqual(summary.split("\n").filter((line) => line.startsWith("- ")), ["- 10.0.0.1", "- https://example.com"]);
+});
+
+test("shortened text never ends in half a character", () => {
+  const emoji = "\u{1F600}".repeat(400);
+  for (const extra of [0, 1]) {
+    assert.ok(truncateHeadAndTail(emoji, 100 + extra, 100 + extra).isWellFormed());
+    assert.ok(boundRecent(emoji, 300 + extra)!.isWellFormed());
+  }
 });
 
 test("only the plugin's own in-flight summary request is rewritten, over HTTP and WebSocket", async () => {
