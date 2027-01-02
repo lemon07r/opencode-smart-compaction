@@ -18,7 +18,7 @@ opencode plugin update
 opencode api get /api/plugin
 ```
 
-If `/api/plugin` still reports the old version, run `opencode service restart`.
+If `/api/plugin` still reports the old version, restart OpenCode: `opencode service restart`, or through the service manager if a systemd unit runs it, because the command would start a second server beside that unit.
 
 Compact a session that has at least two exchanges:
 
