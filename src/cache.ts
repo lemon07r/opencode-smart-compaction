@@ -81,6 +81,25 @@ export function createCacheTracker() {
   };
 }
 
+/** What models charge for a large image, rounded up. Its base64 text is far longer and says nothing about the cost. */
+const IMAGE_TOKENS = 5_000;
+const isImage = (value: unknown) => {
+  const mime = (value as { mime?: unknown } | null)?.mime;
+  return typeof mime === "string" && mime.startsWith("image/");
+};
+
+const jsonChars = (value: unknown) => JSON.stringify(value)?.length ?? 0;
+
+function estimatedChars(value: unknown): number {
+  let images = 0;
+  const text = JSON.stringify(value, (_key, item: unknown) => {
+    if (!isImage(item)) return item;
+    images++;
+    return null;
+  });
+  return (text?.length ?? 0) + images * IMAGE_TOKENS * 4;
+}
+
 /** Pure guard: a full-history request is worthwhile only with a warm, matching prefix and output room. */
 export function cacheReusePlan(input: {
   enabled: boolean;
@@ -107,14 +126,14 @@ export function cacheReusePlan(input: {
   const index = context.findIndex((message) => message.id === step.assistantMessageID);
   const assistant = context[index];
   if (!assistant || assistant.type !== "assistant") return "step-not-in-context";
-  const chars = (value: unknown) => JSON.stringify(value)?.length ?? 0;
   let pendingChars = 0;
   for (const part of assistant.content) {
     if (part.type !== "tool") continue;
-    if (part.state.status === "completed" || part.state.status === "error") pendingChars += chars(part.state.content);
-    if (part.state.status === "error") pendingChars += chars(part.state.error);
+    if (part.state.status === "completed") pendingChars += estimatedChars(part.state.content);
+    // OpenCode sends a failed result as JSON text, images included.
+    if (part.state.status === "error") pendingChars += jsonChars(part.state.error) + jsonChars(part.state.content);
   }
-  for (const message of context.slice(index + 1)) pendingChars += chars(message);
+  for (const message of context.slice(index + 1)) pendingChars += estimatedChars(message);
   const projected = contextTokens(step.tokens) + Math.ceil(pendingChars / 4) + Math.ceil(prompt.length / 4);
   if (limits?.input && limits.input > 0 && projected + 8_000 > limits.input) return "insufficient-room";
   const room = window - projected - 8_000;

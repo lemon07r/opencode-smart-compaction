@@ -160,8 +160,9 @@ export default {
           backgroundProcesses: shells.running(event.sessionID),
           runningSubagents: subagentLines,
           subagentsVerified: context !== undefined,
-          // The cached path sees every stored message; the stateless path only what could be adapted.
-          recentCoverage: adapted?.complete ? coverage : undefined,
+          // The cached path sees every stored message; the stateless path only what could be adapted. Covering
+          // nothing still tells the agent that the recent context is newer.
+          recentCoverage: adapted && !adapted.complete ? coveredRecent([]) : coverage,
           cachedRecentCoverage: coverage,
           rootDir: git.rootDir || rootDir,
         };

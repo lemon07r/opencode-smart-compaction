@@ -69,7 +69,11 @@ const storedResult = (text: string) => {
   const points = Array.from(text.slice(0, STORED_RESULT_CHARS * 2 + 2));
   return points.length <= STORED_RESULT_CHARS ? text : `${points.slice(0, STORED_RESULT_CHARS).join("")}\n[truncated]`;
 };
+/** Only the name: OpenCode's recent context holds no more than that of an attachment either. */
 const attached = (mime: string, name: string | null | undefined) => `[Attached ${mime}${name === undefined ? "" : `: ${name}`}]`;
+
+const attachedFiles = (message: Extract<ContextMessage, { type: "user" }>) =>
+  (message.files ?? []).map((file) => attached(file.mime, file.name ?? (file.source.type === "uri" ? file.source.uri : "inline attachment")));
 
 /** One stored message as OpenCode writes it into the recent context, or undefined while it can still change. */
 function storedText(message: ContextMessage): string | undefined {
@@ -78,7 +82,7 @@ function storedText(message: ContextMessage): string | undefined {
       return [
         ...(message.skills ?? []).flatMap((skill) => (skill.text === undefined ? [] : [`[Skill activated: ${skill.name}]\n${skill.text}`])),
         `[User]: ${message.text}`,
-        ...(message.files ?? []).map((file) => attached(file.mime, file.name ?? (file.source.type === "uri" ? file.source.uri : "inline attachment"))),
+        ...attachedFiles(message),
       ].join("\n");
     case "location-switched":
       return `[User]: The working directory has been changed to ${message.location.directory}.`;
@@ -130,8 +134,11 @@ export function adaptKeptMessages(stored: readonly ContextMessage[]): { messages
   const messages = stored.flatMap((message): unknown[] => {
     switch (message.type) {
       case "user":
-        if (message.files?.length || message.agents?.length || message.skills?.length) complete = false;
-        return message.text.trim() ? [text("user", message.text)] : [];
+        return [
+          ...(message.skills ?? []).flatMap((skill) => (skill.text === undefined ? [] : [text("assistant", `[Historical skill context: ${skill.name}]: ${skill.text}`)])),
+          ...(message.text.trim() ? [text("user", message.text)] : []),
+          ...attachedFiles(message).map((line) => text("assistant", line)),
+        ];
       case "synthetic": {
         const source = typeof message.metadata?.source === "string" ? ` (source: ${message.metadata.source})` : "";
         return message.text.trim() ? [text("assistant", `[Synthetic context]${source}: ${message.text}`)] : [];
@@ -176,10 +183,7 @@ export function adaptKeptMessages(stored: readonly ContextMessage[]): { messages
             complete = false;
             continue;
           }
-          if (part.state.status !== "running") {
-            if (part.state.status !== "completed" && part.state.status !== "error") complete = false;
-            else if (part.state.content?.some((item) => item.type !== "text")) complete = false;
-          }
+          if (part.state.status !== "running" && part.state.status !== "completed" && part.state.status !== "error") complete = false;
           content.push({ type: "tool-call", id: part.id, name: part.name, input: part.state.input });
           if (part.state.status === "running") {
             content.push({ type: "text", text: `[Tool status: ${part.name} (${part.id})]: running` });
@@ -188,7 +192,7 @@ export function adaptKeptMessages(stored: readonly ContextMessage[]): { messages
             part.state.status === "completed"
               ? { type: "content", value: part.state.content }
               : part.state.status === "error"
-                ? { type: "error", value: [part.state.error.message, ...(part.state.content?.flatMap((item) => item.type === "text" ? [item.text] : []) ?? [])].join("\n") }
+                ? { type: "error", value: [part.state.error.message, ...(part.state.content?.map((item) => (item.type === "text" ? item.text : attached(item.mime, item.name))) ?? [])].join("\n") }
                 : undefined;
           if (result) results.push({ role: "tool", content: [{ type: "tool-result", id: part.id, name: part.name, result }] });
         }

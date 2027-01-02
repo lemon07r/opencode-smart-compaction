@@ -9,7 +9,7 @@ import { cacheReusePlan, createCacheTracker } from "../src/cache.ts";
 import { createModelLimits } from "../src/model-limits.ts";
 import { getGitEngineeringState, getSessionGitState } from "../src/git-state.ts";
 import { commandDirectories, coveredChars, markedCoverage, parseCheckpoint, readSessionFacts, recentDigest } from "../src/session.ts";
-import { extractProtectedFacts, formatFileOperationsXml, LONG_SUMMARY_NUDGE } from "../src/prompt.ts";
+import { extractProtectedFacts, formatFileOperationsXml, LONG_SUMMARY_NUDGE, RECENT_SUMMARIZED_NOTE } from "../src/prompt.ts";
 import { createPrefixStore } from "../src/prefix.ts";
 import { adaptKeptMessages, boundRecent, coveredRecent, DEFAULT_MAX_RECENT_TOKENS, keptMessages, RECENT_OMITTED_NOTE, shortenToolSections, trimRecentContext } from "../src/recent.ts";
 import { carriedSubagents, carriedSubagentsVerified, extractCompletedSubagentIDs, formatSubagent, isSessionFinished, runningSubagents } from "../src/subagents.ts";
@@ -704,6 +704,24 @@ test("cache budgeting counts unmeasured tool results, errors, and every message 
   ] }] as never }), "insufficient-room", "a large unmeasured tool result can exhaust the context window");
 });
 
+test("cache budgeting counts an image by what a model is charged for it, not by its encoded size", () => {
+  const data = "A".repeat(400_000);
+  const plan = (content: unknown[], files: unknown[] = [], status = "completed") => cacheReusePlan({
+    enabled: true, model: { providerID: "p", id: "m" }, now: 1, prompt: "123456789",
+    step: { model: "p/m#", startedAt: 0, assistantMessageID: "measured", tokens: { input: 236_000, output: 0, reasoning: 0, cache: { read: 1_000, write: 0 } } },
+    limits: { context: 320_000 },
+    context: [
+      { id: "measured", type: "assistant", time: { completed: 1 }, content: [{ type: "tool", id: "t", name: "read", state: { status, input: {}, content } }] },
+      { id: "after", type: "user", text: "Look", files },
+    ] as never,
+  });
+  const image = { type: "file", uri: `data:image/jpeg;base64,${data}`, mime: "image/jpeg" };
+  assert.deepEqual(plan([image, image, image], [{ data, mime: "image/png", source: { type: "inline" } }]), { maxTokens: 32_000 });
+  assert.equal(plan(Array.from({ length: 16 }, () => image)), "insufficient-room", "many images still use up the window");
+  assert.equal(plan([{ ...image, mime: "application/pdf" }]), "insufficient-room", "other files keep the cautious estimate");
+  assert.equal(plan([image], [], "error"), "insufficient-room", "a failed result is sent as JSON text, so its image costs its full size");
+});
+
 test("cache budgeting respects a smaller input limit even when the context window has room", () => {
   const base: Parameters<typeof cacheReusePlan>[0] = {
     enabled: true, model: { providerID: "p", id: "m" }, now: 1, prompt: "123456789",
@@ -1371,20 +1389,39 @@ test("skill, system, synthetic, and shell history reach the prompt without becom
   assert.ok(summarizesRecent(event.result?.summary));
 });
 
-test("unsupported stored content and attachments withhold the kept-tail marker", async () => {
+test("attachments in the kept tail are named in the summary request and covered", async () => {
+  const image = { type: "file", uri: `data:image/png;base64,${"A".repeat(400_000)}`, mime: "image/png", name: "shot.png" };
+  const tail = [
+    { id: "u", type: "user", text: "Match this design", files: [{ data: "A".repeat(400_000), mime: "image/jpeg", name: "design.jpg", source: { type: "inline" } }], agents: [{ name: "worker" }], skills: [{ id: "skills/deploy", name: "Deploy", text: "Ship with care" }] },
+    { id: "a", type: "assistant", time: { completed: 1 }, content: [
+      { type: "tool", id: "ok", name: "read", state: { status: "completed", input: {}, content: [image] } },
+      { type: "tool", id: "bad", name: "read", state: { status: "error", input: {}, error: { message: "failed" }, content: [{ ...image, name: "partial.png" }] } },
+    ] },
+  ];
+  let prompt = "";
+  const hooks = await loadHooks(async (input) => {
+    prompt = input.prompt;
+    return { text: SIX_SECTIONS };
+  }, [], [{ id: "boundary", type: "user", text: "start" }, ...tail]);
+  const event = compactionEvent();
+  event.messages = [withID("boundary", user("start"))] as never;
+  await hooks.get("compaction")!(event);
+  for (const expected of ["[Attached image/jpeg: design.jpg]", "[Attached image/png: shot.png]", "[Attached image/png: partial.png]", "Ship with care"]) {
+    assert.ok(prompt.includes(expected), `${expected} reaches summary generation`);
+  }
+  assert.ok(!prompt.includes("AAAA"), "image data stays out of the prompt");
+  const { chars, digest } = coveredRecent(tail as never);
+  assert.ok(event.result?.summary.includes(`<recent-context-summarized chars="${chars}" digest="${digest}">`));
+});
+
+test("unsupported stored content is never counted as covered, but the agent still learns which side is newer", async () => {
   const unsupported = [
     { type: "compaction", status: "completed", summary: "other checkpoint", recent: "unknown recent content" },
     { type: "compaction", status: "running", summary: "unfinished", recent: "unknown recent content" },
     { type: "future-message", text: "unrecognized content" },
-    { type: "user", text: "inline attachment", files: [{ data: "ZmlsZQ==", mime: "text/plain", source: { type: "inline" } }] },
-    { type: "user", text: "URI attachment", files: [{ data: "", mime: "image/png", source: { type: "uri", uri: "file:///repo/picture.png" } }] },
-    { type: "user", text: "agent attachment", agents: [{ name: "worker" }] },
-    { type: "user", text: "skill attachment", skills: [{ id: "skills/deploy", name: "Deploy", text: "inline skill" }] },
     { type: "assistant", content: [{ type: "text", text: "partial assistant" }, { type: "tool", id: "stream", name: "shell", state: { status: "streaming", input: "{\"command\":" } }] },
     { type: "assistant", content: [{ type: "future-part", text: "unrecognized part" }] },
     { type: "assistant", content: [{ type: "tool", id: "future", name: "shell", state: { status: "future-status", input: {} } }] },
-    { type: "assistant", content: [{ type: "tool", id: "file", name: "read", state: { status: "completed", input: {}, content: [{ type: "file", uri: "file:///repo/picture.png", mime: "image/png" }] } }] },
-    { type: "assistant", content: [{ type: "tool", id: "file_error", name: "read", state: { status: "error", input: {}, error: { message: "failed" }, content: [{ type: "file", uri: "file:///repo/picture.png", mime: "image/png" }] } }] },
   ];
   for (const [index, message] of unsupported.entries()) {
     assert.equal(adaptKeptMessages([message] as never).complete, false, `unsupported fixture ${index} is not covered`);
@@ -1402,7 +1439,8 @@ test("unsupported stored content and attachments withhold the kept-tail marker",
     await hooks.get("compaction")!(event);
     assert.ok(prompt.includes("[User]: partially adapted tail"), "known portions still enrich the summary");
     assert.ok(event.result, `unsupported fixture ${index} still generates a summary`);
-    assert.ok(!summarizesRecent(event.result.summary), `unsupported fixture ${index} withholds the marker`);
+    assert.ok(event.result.summary.includes('<recent-context-summarized chars="0"'), `unsupported fixture ${index} covers nothing`);
+    assert.ok(event.result.summary.includes(RECENT_SUMMARIZED_NOTE), `unsupported fixture ${index} still says the recent context is newer`);
     const original = checkpointMessage(event.result.summary, `[User]: ${"x".repeat(1_000)}`);
     const contextEvent = { messages: [original] };
     await hooks.get("context")!(contextEvent);
